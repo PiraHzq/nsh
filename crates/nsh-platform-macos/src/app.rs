@@ -686,7 +686,7 @@ fn show_launched(window: &NSWindow, surface: &Surface, background: bool) {
     } else {
         window.makeKeyAndOrderFront(None);
         window.makeFirstResponder(Some(surface.root.ns()));
-        NSApplication::sharedApplication(surface.mtm).activate();
+        crate::window::activate_ask(&NSApplication::sharedApplication(surface.mtm));
     }
 }
 
@@ -840,7 +840,7 @@ define_class!(
             // A link opened while the app runs brings it forward. The host
             // stays hidden: the app's `reopen` listeners open or focus the
             // window they want.
-            app.activate();
+            crate::window::activate_ask(app);
             let surface = RUNNING.with(|running| {
                 running
                     .borrow()
