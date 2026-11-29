@@ -841,11 +841,13 @@ pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platfo
     if surface.appearance.replace(appearance) == appearance {
         return;
     }
-    surface
-        .root
-        .ns()
-        .setAppearance(ns_appearance(appearance).as_deref());
-    crate::window::set_appearance(surface, ns_appearance(appearance).as_deref());
+    let ns = ns_appearance(appearance);
+    surface.root.ns().setAppearance(ns.as_deref());
+    crate::window::set_appearance(surface, ns.as_deref());
+    // Keep the native traffic lights on the window's scheme: AppKit restyles
+    // them from the system appearance on deactivation, which makes their
+    // inactive gray vanish into a light window on a dark system.
+    crate::chrome::set_controls_appearance(surface, ns.as_deref());
     update(surface);
 }
 

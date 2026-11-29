@@ -67,9 +67,10 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSButton, NSEvent, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem,
-    NSRunningApplication, NSScreen, NSView, NSViewFrameDidChangeNotification, NSWindow,
-    NSWindowButton, NSWindowDidResizeNotification, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSAppearance, NSAppearanceCustomization, NSApplication, NSButton, NSEvent,
+    NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSRunningApplication, NSScreen, NSView,
+    NSViewFrameDidChangeNotification, NSWindow, NSWindowButton, NSWindowDidResizeNotification,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
@@ -794,6 +795,19 @@ pub(crate) fn place_controls(surface: &Surface, id: NodeId, bar: &TitleBar, wind
     place_traffic_lights(surface, id, bar, window);
     place_at_offset(bar, window);
     bar.placing.set(false);
+}
+
+/// Pins the traffic lights to the window's appearance. AppKit restyles them
+/// when the window deactivates; left with no appearance of their own they
+/// follow the system's, whose inactive gray can vanish into a light window
+/// (a light app on a dark system is where it shows).
+pub(crate) fn set_controls_appearance(surface: &Surface, appearance: Option<&NSAppearance>) {
+    let placed = surface.main_window.title_bar.traffic_lights.borrow();
+    if let Some(placed) = placed.as_ref() {
+        for (button, _) in &placed.buttons {
+            button.setAppearance(appearance);
+        }
+    }
 }
 
 /// Puts the window's buttons where the app put them, if it did.
