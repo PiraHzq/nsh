@@ -36,11 +36,13 @@ use serde::Deserialize;
 /// `IPHONEOS_DEPLOYMENT_TARGET`, `cargo xtask dist`).
 pub(crate) const IOS_MINIMUM: &str = "15.0";
 
-/// The oldest macOS the AppKit runtime runs on (its display links are
-/// `NSView`'s, new in macOS 14). Packages declare it
+/// The oldest macOS the AppKit runtime runs on. Display links are
+/// `NSView`'s, new in macOS 14; older systems drive frames from the
+/// deadline timer instead (nsh-platform-macos's `no_display_link`),
+/// and the other 14-only calls are guarded. Packages declare it
 /// (`LSMinimumSystemVersion`) unless the app raises it, and builds of an
 /// app's Rust code for macOS compile for it as for iOS.
-pub(crate) const MACOS_MINIMUM: &str = "14.0";
+pub(crate) const MACOS_MINIMUM: &str = "12.0";
 
 /// The oldest systems an app runs on, as its packages declare them: its
 /// own `<platform>.infoPlist` minimum when it raises the runtime's, else
@@ -1635,7 +1637,7 @@ mod tests {
         }
         let below = [
             (ApplePlatform::Ios, ["14.0", "14.9.9", "13", "8"]),
-            (ApplePlatform::Macos, ["13.0", "13.9.9", "13", "10.15"]),
+            (ApplePlatform::Macos, ["11.9.9", "11", "10.15", "10"]),
         ];
         for (platform, values) in below {
             for value in values {
@@ -1689,12 +1691,12 @@ mod tests {
                 .check()
                 .is_ok()
         );
-        let error = macos(serde_json::json!({ "infoPlist": { "LSMinimumSystemVersion": "13.0" } }))
+        let error = macos(serde_json::json!({ "infoPlist": { "LSMinimumSystemVersion": "11.0" } }))
             .check()
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("macos.infoPlist.LSMinimumSystemVersion: \"13.0\" is below"),
+            error.contains("macos.infoPlist.LSMinimumSystemVersion: \"11.0\" is below"),
             "{error}"
         );
         // The other platform's key is the app's own, as it writes it.

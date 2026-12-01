@@ -41,7 +41,9 @@ NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native 
 ```
 
 Features: `js` (default; JS apps; without it the crate only runs Rust apps and links no QuickJS) and `dev` (the dev
-server client, log forwarding, the error overlay: `dev.rs`). The runtime needs macOS 14 (`NSView`'s display links).
+server client, log forwarding, the error overlay: `dev.rs`). The runtime runs on macOS 12 and later: `NSView`'s
+display links are new in macOS 14, so older systems drive frames from the deadline timer instead
+(`no_display_link`), and the other 14-only calls are guarded (`activate_ask`).
 
 ## Dialog fades
 

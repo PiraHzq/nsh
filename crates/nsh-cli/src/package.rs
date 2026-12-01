@@ -4422,14 +4422,14 @@ mod tests {
         fs::create_dir_all(&app).unwrap();
         fs::write(
             app.join("nsh.json"),
-            serde_json::json!({ "macos": { "infoPlist": { "LSMinimumSystemVersion": "13.0" } } })
+            serde_json::json!({ "macos": { "infoPlist": { "LSMinimumSystemVersion": "11.0" } } })
                 .to_string(),
         )
         .unwrap();
         let error = read_config(&app.join("App.tsx")).unwrap_err().to_string();
         assert!(
             error.contains(
-                "nsh.json macos.infoPlist.LSMinimumSystemVersion: \"13.0\" is below NSH's minimum"
+                "nsh.json macos.infoPlist.LSMinimumSystemVersion: \"11.0\" is below NSH's minimum"
             ),
             "{error}"
         );
@@ -5064,13 +5064,13 @@ mod tests {
         let mut bad_meta = crate::module_meta::ModuleMeta::default();
         bad_meta
             .macos_info
-            .insert("LSMinimumSystemVersion".into(), serde_json::json!("13.0"));
+            .insert("LSMinimumSystemVersion".into(), serde_json::json!("11.0"));
         bad_meta
             .apply(&mut bad_config, crate::module_meta::Platform::Macos)
             .unwrap();
         let error = bad_config.macos.check().unwrap_err().to_string();
         assert!(
-            error.contains("macos.infoPlist.LSMinimumSystemVersion: \"13.0\" is below"),
+            error.contains("macos.infoPlist.LSMinimumSystemVersion: \"11.0\" is below"),
             "{error}"
         );
     }
