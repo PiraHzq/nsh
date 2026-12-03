@@ -2149,8 +2149,9 @@ fn report(surface: &Surface, phase: TouchPhase, changed: &Pointer, activated: Op
     };
     let event = TouchEvent {
         phase,
-        // `PointerEvent::time` is in seconds, a touch's in milliseconds.
-        timestamp: changed.time * 1000.0,
+        // `Pointer::time` is already milliseconds (`pointer()` converts the
+        // event's seconds), so a touch's timestamp takes it as is.
+        timestamp: changed.time,
         points,
         modifiers: changed.modifiers.core(),
         activated,
