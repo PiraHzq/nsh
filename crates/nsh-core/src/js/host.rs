@@ -122,7 +122,7 @@ pub fn element_bits(tag: crate::Tag) -> u32 {
             Tag::Video => on::VIDEO,
             Tag::InputAccessory => on::INPUT_ACCESSORY,
             Tag::View | Tag::GpuView => on::VIEW,
-            Tag::Shader => on::VIEW | on::SHADER,
+            Tag::Shader => on::VIEW | on::SHADER | on::FILL,
             Tag::ShaderEffect => on::VIEW | on::SHADER | on::EFFECT,
             Tag::ShaderTransition => on::VIEW | on::SHADER | on::TRANSITION,
             Tag::ScreenEffect => on::SHADER | on::EFFECT,
@@ -272,6 +272,9 @@ pub mod on {
     pub const EFFECT: u32 = 1 << 15;
     /// Shader transitions (`ShaderTransition`, `ScreenTransition`).
     pub const TRANSITION: u32 = 1 << 16;
+    /// `<Shader>` only (a shader that fills its box, not an effect or a
+    /// transition).
+    pub const FILL: u32 = 1 << 17;
     /// Set by the runtime itself, not part of the elements' types.
     pub const INTERNAL: u32 = 1 << 31;
 }
@@ -1158,7 +1161,6 @@ pub const INTERNAL_EVENTS: &[EventKind] = &[
     EventKind::OpenAppSettings,
     EventKind::ClipboardWrite,
     EventKind::ScreenColor,
-    EventKind::Share,
     EventKind::CanvasImage,
     EventKind::FileRequest,
     EventKind::Notification,
@@ -1203,6 +1205,7 @@ const GROUPS: &[(u32, &str, &str)] = &[
     (on::SHADER, "Shader", "shaders"),
     (on::EFFECT, "ShaderEffect", "shader effects"),
     (on::TRANSITION, "ShaderTransition", "shader transitions"),
+    (on::FILL, "ShaderFill", "`<Shader>`"),
     (on::INPUT_ACCESSORY, "InputAccessory", "input accessories"),
     (on::OVERLAY, "Overlay", "`<Overlay>`"),
 ];

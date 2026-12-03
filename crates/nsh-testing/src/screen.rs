@@ -13,9 +13,9 @@ use std::{
 };
 
 use nsh_core::{
-    AccessibilityRole, AccessibilityState, Bounds, Command, Dialog, EventKind, EventMask,
-    GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch, MountItem,
-    NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, ViewKind,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EventKind,
+    EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch,
+    MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, ViewKind,
     element::{ClipboardItem, PropEnum},
     keymap::Keystroke,
 };
@@ -175,7 +175,7 @@ pub struct Screen {
     /// Modals presented since the last call (`onShow`).
     presented: Vec<NodeId>,
     /// The dialogs shown, in order, and how many were answered.
-    dialogs: Vec<Dialog>,
+    dialogs: Vec<AlertDialogRequest>,
     answered: usize,
     /// The dialogs the app closed itself (`DialogCloser::close`), by id.
     closed_dialogs: HashSet<u32>,
@@ -200,10 +200,6 @@ pub struct Screen {
     url_opens: Vec<(u32, String)>,
     /// The screen colors asked for (`pick_screen_color`), to answer.
     screen_colors: Vec<u32>,
-    /// What the app shared (`Share.show`), in order.
-    shares: Vec<nsh_core::share::ShareSheet>,
-    /// The shares to answer.
-    share_answers: Vec<u32>,
     /// The requests on local paths that reached the platform
     /// (`pick_paths`, `open_path`, ...), in order.
     file_requests: Vec<nsh_core::file_dialog::FileRequest>,
@@ -293,6 +289,9 @@ struct ScreenHeader {
     /// How many trailing system buttons (`ios.headerRightItems`) stand at
     /// the bar's end.
     right_items: usize,
+    /// How many leading system buttons (`ios.headerLeftItems`) stand at
+    /// the bar's start.
+    left_items: usize,
 }
 
 #[derive(Debug, Default)]
@@ -447,6 +446,9 @@ pub struct AccessibilityNode {
     pub busy: bool,
     /// Its `accessibilityValue.text`.
     pub value: Option<String>,
+    /// It is a multi-line text field (an input's `multiline`); `false` for
+    /// other views.
+    pub multiline: bool,
     /// Its `accessibilityLevel`.
     pub level: Option<u32>,
     /// Its `accessibilityDescription`.
@@ -731,6 +733,7 @@ impl Screen {
                             large_title: config.large_title,
                             back_visible: config.back_visible,
                             right_items: config.right_items.len(),
+                            left_items: config.left_items.len(),
                         },
                     );
                 }
@@ -949,11 +952,6 @@ impl Screen {
                 self.url_opens.push((*id, url.clone()));
             }
             Command::PickScreenColor { id } => self.screen_colors.push(*id),
-            // Recorded, never shared: a test's machine has no share sheet.
-            Command::Share { id, sheet } => {
-                self.shares.push((**sheet).clone());
-                self.share_answers.push(*id);
-            }
             // Recorded, never carried out: a test's machine opens, shows
             // and trashes nothing.
             Command::FileRequest { id, request } => {
@@ -1271,6 +1269,7 @@ impl Screen {
                 pressed: v.accessibility_state.pressed,
                 busy: v.accessibility_state.busy,
                 value: v.value_text.as_deref().map(str::to_owned),
+                multiline: v.input.as_ref().is_some_and(|i| i.config.multiline),
                 level: v.level,
                 description: v.description.as_deref().map(str::to_owned),
                 children: Vec::new(),
@@ -1592,6 +1591,17 @@ impl Screen {
         children
     }
 
+    /// A screen for the app that replaces this one's (a reload), in the
+    /// same window: its viewport and system bar, none of its views.
+    #[cfg(feature = "agent")]
+    pub(crate) fn restarted(&self) -> Screen {
+        Screen {
+            viewport: self.viewport,
+            system_bar: self.system_bar,
+            ..Screen::default()
+        }
+    }
+
     /// The window is `size` (what lies outside it is not on screen).
     pub(crate) fn set_viewport(&mut self, size: Size<Points>) {
         self.viewport = Some(size);
@@ -1669,8 +1679,10 @@ impl Screen {
                     places.push((id, INSET, size));
                     INSET + size.width.0 + INSET
                 }
-                None if back => INSET + BACK,
-                None => INSET,
+                None => {
+                    let start = if back { INSET + BACK } else { INSET };
+                    start + header.left_items as f32 * BUTTON
+                }
             };
             let trailing = match right {
                 Some((id, size)) => {
@@ -1962,7 +1974,7 @@ impl Screen {
     }
 
     /// The dialogs shown so far, in order (`AlertDialog.show`, action sheets).
-    pub fn dialogs(&self) -> &[Dialog] {
+    pub fn dialogs(&self) -> &[AlertDialogRequest] {
         &self.dialogs
     }
 
@@ -1979,7 +1991,7 @@ impl Screen {
     }
 
     /// The oldest dialog neither answered nor closed yet.
-    pub(crate) fn pending_dialog(&self) -> Option<&Dialog> {
+    pub(crate) fn pending_dialog(&self) -> Option<&AlertDialogRequest> {
         self.pending_dialog_at().map(|at| &self.dialogs[at])
     }
 
@@ -2073,19 +2085,6 @@ impl Screen {
     /// The requests on local paths to answer since the last call.
     pub(crate) fn take_file_answers(&mut self) -> Vec<(u32, nsh_core::file_dialog::FileRequest)> {
         std::mem::take(&mut self.file_answers)
-    }
-
-    /// What the app shared (`Share.show`, [`nsh_core::element::share`]),
-    /// in order: what reached the platform, past the content's checks and
-    /// the `share` capability (only once the environment has
-    /// [`nsh_core::platform::Environment::share`]).
-    pub fn shares(&self) -> &[nsh_core::share::ShareSheet] {
-        &self.shares
-    }
-
-    /// The share requests to answer since the last call.
-    pub(crate) fn take_share_answers(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.share_answers)
     }
 
     /// The screen color requests to answer since the last call.
@@ -2248,6 +2247,18 @@ impl Screen {
                 .get(&id)
                 .and_then(|v| v.value_text.as_deref())
                 .or_else(|| self.input(id).map(|input| input.text.as_str()))),
+            Pick::Many(n) => Err(format!("`{selector}` matches {n} inputs")),
+            Pick::None | Pick::Disabled => Ok(None),
+        }
+    }
+
+    /// The text the input `selector` names holds in its native field, even
+    /// when [`Screen::input_text`] reads an accessibility value in its
+    /// place (a composed editor's sink); an error when it names several.
+    pub fn input_field_text(&self, selector: &str) -> Result<Option<&str>, String> {
+        let parsed = Selector::parse(selector)?;
+        match self.input_view(&parsed) {
+            Pick::One(id) => Ok(self.input(id).map(|input| input.text.as_str())),
             Pick::Many(n) => Err(format!("`{selector}` matches {n} inputs")),
             Pick::None | Pick::Disabled => Ok(None),
         }
@@ -3458,6 +3469,16 @@ impl Screen {
                 && self
                     .bounds_in_root(*stop)
                     .is_some_and(|bounds| bounds.contains(&point))
+        })
+    }
+
+    /// Whether `id` or a view it is in is `focusable={false}`: a press
+    /// there leaves the focus where it is (a completion list, a toolbar).
+    pub(crate) fn keeps_focus(&self, id: NodeId) -> bool {
+        self.window_chain(id).iter().any(|id| {
+            self.nodes
+                .get(id)
+                .is_some_and(|v| v.focusable == Some(false))
         })
     }
 

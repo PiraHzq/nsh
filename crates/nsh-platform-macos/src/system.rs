@@ -79,8 +79,8 @@ use std::{
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use nsh_core::{
-    Command, Dialog, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue, ROOT_ID,
-    geometry::px, platform::clipboard,
+    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
+    ROOT_ID, geometry::px, platform::clipboard,
 };
 use nsh_engine::{
     ColorScheme, Edges, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
@@ -707,7 +707,6 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             crate::file_requests::pick_files(surface, *id, request);
         }
         Command::PickScreenColor { id } => crate::screen_color::pick_screen_color(surface, *id),
-        Command::Share { id, sheet } => crate::share::schedule(surface, *id, sheet),
         Command::RenderCanvas {
             id,
             drawing,
@@ -764,6 +763,10 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress => {}
+        // The app's design tokens, for the platform's own controls: here
+        // they are AppKit's (`NSAlert`, `NSMenu`), drawn in the system's
+        // look, and the app's views already have the tokens resolved.
+        Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("macos", &other),
     }
 }
@@ -919,7 +922,7 @@ impl DialogAnswer {
 
 /// The text field of `dialog`'s input, made to be `alert`'s accessory view
 /// (an alert's only), focused as it shows.
-fn text_field(alert: &NSAlert, dialog: &Dialog) -> Option<Retained<NSTextField>> {
+fn text_field(alert: &NSAlert, dialog: &AlertDialogRequest) -> Option<Retained<NSTextField>> {
     let input = dialog.input.as_ref().filter(|_| !dialog.sheet)?;
     let mtm = MainThreadMarker::from(alert);
     let field = NSTextField::textFieldWithString(&NSString::from_str(&input.text), mtm);
@@ -940,7 +943,12 @@ fn text_field(alert: &NSAlert, dialog: &Dialog) -> Option<Retained<NSTextField>>
 /// text as it takes the focus, so without `select_all` the caret goes
 /// after it once the alert shows; while a required field is empty only
 /// the cancel buttons are enabled (`order` as in [`Shown::order`]).
-fn follow_text_field(alert: &NSAlert, dialog: &Dialog, order: &[usize], answer: &DialogAnswer) {
+fn follow_text_field(
+    alert: &NSAlert,
+    dialog: &AlertDialogRequest,
+    order: &[usize],
+    answer: &DialogAnswer,
+) {
     let (Some(field), Some(input)) = (&answer.field, &dialog.input) else {
         return;
     };
@@ -1009,7 +1017,7 @@ fn follow_text_field(alert: &NSAlert, dialog: &Dialog, order: &[usize], answer: 
 /// its window) shows its alert on its own too, app-modal in the app that
 /// embeds it, as the open and save panels do. Answers the button's index;
 /// -1 when it closes without one.
-fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
+fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     let mtm = surface.mtm;
     let alert = NSAlert::new(mtm);
     let answer = Rc::new(DialogAnswer {
@@ -1562,17 +1570,10 @@ fn attributed_html(text: &NSAttributedString) -> Option<String> {
     Some(String::from_utf8_lossy(&data.to_vec()).into_owned())
 }
 
-/// Whether `pasteboard` holds what a text view's own paste leaves out:
-/// images or local files (reading the types is no paste: no privacy
-/// notice).
-pub(crate) fn has_pasted_files(pasteboard: &NSPasteboard) -> bool {
-    pasteboard.types().is_some_and(|types| {
-        IMAGE_TYPES
-            .iter()
-            .map(|(_, kind)| *kind)
-            .chain(["public.file-url"])
-            .any(|kind| types.containsObject(&NSString::from_str(kind)))
-    })
+/// Whether `pasteboard` holds any type (reading the types is no paste:
+/// no privacy notice).
+pub(crate) fn has_pasted_types(pasteboard: &NSPasteboard) -> bool {
+    pasteboard.types().is_some_and(|types| !types.is_empty())
 }
 
 /// Encoded image `bytes` (a TIFF) encoded again as PNG.
@@ -1648,7 +1649,7 @@ mod tests {
         NSData, NSDictionary, NSPropertyListFormat, NSPropertyListSerialization, NSString,
     };
 
-    use super::{Shows, answered_index, next_alone, paste_item, pasted_html};
+    use super::{Shows, answered_index, has_pasted_types, next_alone, paste_item, pasted_html};
 
     #[test]
     fn alerts_on_their_own_show_one_at_a_time_oldest_first() {
@@ -1811,5 +1812,26 @@ mod tests {
     fn no_formatted_content() {
         let board = board("public.utf8-plain-text", b"plain");
         assert_eq!(pasted_html(&board), None);
+    }
+
+    #[test]
+    fn pasteboard_types_include_custom_and_exclude_empty() {
+        let empty = NSPasteboard::pasteboardWithUniqueName();
+        empty.clearContents();
+        assert!(!has_pasted_types(&empty));
+
+        let custom = board("com.example.custom-content", br#"{"text":"hi"}"#);
+        assert!(has_pasted_types(&custom));
+
+        let image = board("public.png", b"\x89PNG");
+        assert!(has_pasted_types(&image));
+
+        let file = board("public.file-url", b"file:///tmp/a.txt");
+        assert!(has_pasted_types(&file));
+
+        for pb in [&empty, &custom, &image, &file] {
+            // SAFETY: NSPasteboard's method; these private test pasteboards are not used again.
+            let _: () = unsafe { objc2::msg_send![pb, releaseGlobally] };
+        }
     }
 }

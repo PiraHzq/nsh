@@ -306,10 +306,12 @@ fn windows(cx: &mut TestAppContext) {
     an_embedded_surface_takes_the_keyboard_when_its_app_focuses_a_field(cx);
     text_typed_ahead_of_enter_or_a_binding_lands_in_the_next_field(cx);
     a_popovers_field_follows_its_trigger_in_the_tab_order(cx);
+    tab_wraps_around_inside_an_open_dialog(cx);
     the_app_s_shortcuts_reach_it_while_a_native_component_has_the_keyboard(cx);
     js_and_rust_view_shortcuts_fire_together_in_either_order(cx);
     each_view_s_functions_read_the_context_its_options_gave_its_engine(cx);
     quit_and_close_requests_go_to_the_handler_instead_of_acting(cx);
+    the_quit_shortcut_asks_the_app_without_quitting(cx);
     an_auto_hidden_menu_bar_shows_on_alt_alone_and_while_a_menu_is_open(cx);
     asset_uris_resolve_in_the_first_directory_that_has_the_file(cx);
     the_host_s_theme_overrides_win_over_the_app_s_tokens_they_name(cx);
@@ -674,6 +676,54 @@ fn a_popovers_field_follows_its_trigger_in_the_tab_order(cx: &mut TestAppContext
     on_trigger(&view, cx);
     tab(&view, cx, true);
     wait_for(&view, cx, "before");
+}
+
+/// A field behind an open dialog with two fields in it (#4020).
+const DIALOG_FIELDS: &str = r#"
+import { mount, View } from "nsh";
+import { Dialog, Input } from "nsh/base";
+
+function App() {
+  return (
+    <View style={{ flex: 1, padding: 8, gap: 8 }}>
+      <Input value="behind" style={{ height: 30 }} />
+      <Dialog open accessibilityLabel="Probe" style={{ padding: 8, gap: 8 }}>
+        <Input value="first" style={{ width: 100, height: 30 }} />
+        <Input value="second" style={{ width: 100, height: 30 }} />
+      </Dialog>
+    </View>
+  );
+}
+mount(App);
+"#;
+
+fn tab_wraps_around_inside_an_open_dialog(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", DIALOG_FIELDS, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    let tab = |view: &Entity<AppView>, cx: &mut VisualTestContext, shift: bool| {
+        view.update(cx, |view, _| {
+            let modifiers = crate::input::Modifiers {
+                shift,
+                ..crate::input::Modifiers::default()
+            };
+            let surface = view.surface().clone();
+            assert!(
+                crate::input::key(&surface, down(crate::keys::VK_TAB, modifiers)),
+                "Tab left the dialog"
+            );
+        });
+    };
+    // The dialog focuses its first field; past either end Tab wraps
+    // around to the other, never to the field behind it.
+    wait_for(&view, cx, "first");
+    tab(&view, cx, false);
+    wait_for(&view, cx, "second");
+    tab(&view, cx, false);
+    wait_for(&view, cx, "first");
+    tab(&view, cx, true);
+    wait_for(&view, cx, "second");
 }
 
 struct KeyLog {
@@ -1429,6 +1479,33 @@ fn presses_carry_where_the_pointer_was(cx: &mut TestAppContext) {
     wait_for(&view, cx, "at 10 12 in 18 20");
 }
 
+/// Runs the window until the engine has run everything sent to it so far
+/// and the window has applied the batches that made.
+#[track_caller]
+fn flush_engine(view: &Entity<AppView>, cx: &mut VisualTestContext) {
+    let (done, flushed) = std::sync::mpsc::channel();
+    view.read_with(cx, |view, _| {
+        view.surface().control(|control| {
+            control.flush(move |_| {
+                let _ = done.send(());
+            });
+        });
+    });
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        if flushed.try_recv().is_ok() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the engine never flushed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cx.run_until_parked();
+}
+
 /// Runs the window until the focused field's text satisfies `done`, and
 /// returns it.
 #[track_caller]
@@ -1460,6 +1537,35 @@ impl gpui::Render for Framed {
         use gpui::ParentElement as _;
         div().size_full().child(self.0.clone())
     }
+}
+
+fn the_quit_shortcut_asks_the_app_without_quitting(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+import { mount, signal } from "nsh";
+import { Input } from "nsh/base";
+import { Application } from "nsh/desktop";
+
+function App() {
+    const status = signal("waiting");
+    Application.on("quitRequest", () => status.set("quit requested"));
+    return <Input autoFocus value={status()} style={{ height: 30 }} />;
+}
+mount(App);
+"#,
+        &[],
+    )
+    .unwrap();
+    let (view, cx) = owned_view(cx, inline_options(), code, |_| {});
+    wait_for(&view, cx, "waiting");
+    flush_engine(&view, cx);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-q"
+    } else {
+        "ctrl-q"
+    });
+    wait_for(&view, cx, "quit requested");
 }
 
 /// Opens a window whose root holds an [`AppView`] that owns the window,
@@ -2342,6 +2448,9 @@ fn a_command_without_a_search_field_takes_the_keyboard_on_focus(cx: &mut TestApp
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    // The command binds its keys once the engine hears of the focus: they
+    // reach the window's keymap in a later batch.
+    flush_engine(&view, cx);
     // Its keys reach it: Down moves to the next item, Return chooses it.
     cx.simulate_keystrokes("down");
     cx.run_until_parked();

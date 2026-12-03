@@ -99,13 +99,12 @@ final class Native {
     static final int DOWNLOAD_OFFER = 87;
     static final int DOWNLOAD_PROGRESS = 88;
     static final int DOWNLOAD_END = 89;
-    static final int SHARE = 90;
-    static final int DETENT_CHANGE = 91;
-    static final int FOCUS_IN = 92;
-    static final int FOCUS_OUT = 93;
-    static final int TEXT_DROP = 94;
-    static final int OPEN_APP_SETTINGS = 95;
-    static final int BACK_PROGRESS = 96;
+    static final int DETENT_CHANGE = 90;
+    static final int FOCUS_IN = 91;
+    static final int FOCUS_OUT = 92;
+    static final int TEXT_DROP = 93;
+    static final int OPEN_APP_SETTINGS = 94;
+    static final int BACK_PROGRESS = 95;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -226,9 +225,11 @@ final class Native {
     /**
      * The images or files picked for pick {@code id} (none: cancelled); {@code sizes} holds each one's width and height
      * in pixels; a file not read (larger than the pick reads) has {@code null} data and its size in bytes in
-     * {@code lengths}.
+     * {@code lengths}. Images ({@code prepare}) are prepared as the pick asked ({@code maxDimension} 0: any;
+     * {@code quality} negative: none; {@code current}: their own format) before they go to the engine.
      */
-    static native void picked(long handle, int id, String[] names, String[] types, byte[][] data, int[] sizes, long[] lengths);
+    static native void picked(long handle, int id, String[] names, String[] types, byte[][] data, int[] sizes,
+            long[] lengths, boolean prepare, int maxDimension, float quality, boolean current);
 
     /** A native component emitted {@code name} with {@code json} data (null: none). */
     static native void componentEvent(long handle, int id, String name, String json);
@@ -385,6 +386,12 @@ final class Native {
 
     /** Runs the functions the app asked to run on the UI thread. */
     static native void runMainThreadTasks(long handle);
+
+    /**
+     * Calls {@link NshView#keyboardSettled} once the engine handled the keyboard height sent before and the batches
+     * the app answered with are posted.
+     */
+    static native void settleKeyboard(long handle);
 
     /** Shader view {@code id} is {@code width} × {@code height} px; whether frames should come. */
     static native boolean shaderSize(long handle, int id, int width, int height);

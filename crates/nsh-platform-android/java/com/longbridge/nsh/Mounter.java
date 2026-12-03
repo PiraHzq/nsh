@@ -81,9 +81,8 @@ final class Mounter {
     final int[] dialogColors = new int[10];
     /**
      * The language the app's text shows in ({@code encode.rs} {@code Command::TextLocale}), which
-     * the state words services read ({@link A11y}) and the date and time pickers' values and
-     * dialogs ({@link DateTimePickerComponent}) follow; null until the core names one (English state
-     * words, the system's language for the pickers).
+     * the state words services read ({@link A11y}) follow; null until the core names one (English
+     * state words).
      */
     java.util.Locale textLocale;
     /** The alerts shown and not answered yet, by dialog id: what {@link SystemUi#closeDialog} takes back. */
@@ -340,6 +339,12 @@ final class Mounter {
     private Transition[] layoutAnimation;
     /** Views created by the batch being applied. */
     private final java.util.HashSet<Integer> created = new java.util.HashSet<>();
+    /**
+     * The inputs whose value from JS the batch being applied dropped as stale:
+     * a selection JS set with it in the batch is stale too (its offsets are for
+     * the text JS had, not for what the user typed since).
+     */
+    private final java.util.HashSet<Integer> staleValues = new java.util.HashSet<>();
     /** Running frame / disappearance animations, by view. */
     private final SparseArray<Animator> layoutAnimators = new SparseArray<>();
     private InputBox focused;
@@ -375,9 +380,6 @@ final class Mounter {
         this.density = host.getResources().getDisplayMetrics().density;
         this.images = images;
         components.put(TabBarComponent.NAME, c -> new TabBarComponent(context, c, this::night));
-        components.put(SwitchComponent.NAME, c -> new SwitchComponent(context, c, this::night));
-        components.put(DateTimePickerComponent.NAME,
-                c -> new DateTimePickerComponent(context, c, this::night, () -> textLocale));
         components.put(MenuButtonComponent.NAME, c -> new MenuButtonComponent(context, c, this::night));
         components.put(ContextMenuComponent.NAME, c -> new ContextMenuComponent(context, c, this::night));
         images.redirects = (base, location) -> Native.mediaRedirect(handle(), base, location);
@@ -525,6 +527,9 @@ final class Mounter {
                     if (v instanceof ImageBox && presses && ((ImageBox) v).press == null) {
                         ((ImageBox) v).press = new Pressable(v, this, id);
                     }
+                    if (v instanceof InputBox && presses && ((InputBox) v).press == null) {
+                        ((InputBox) v).press = new Pressable(v, this, id, false, true);
+                    }
                     if (v instanceof TextBox || v instanceof ImageBox) {
                         v.setClickable(presses || (v instanceof TextBox && ((TextBox) v).hasLinks()));
                     }
@@ -592,12 +597,6 @@ final class Mounter {
                         View v = views.valueAt(i);
                         if (v instanceof ComponentBox && ((ComponentBox) v).component instanceof TabBarComponent) {
                             ((TabBarComponent) ((ComponentBox) v).component).appearanceChanged();
-                        }
-                        if (v instanceof ComponentBox && ((ComponentBox) v).component instanceof SwitchComponent) {
-                            ((SwitchComponent) ((ComponentBox) v).component).appearanceChanged();
-                        }
-                        if (v instanceof ComponentBox && ((ComponentBox) v).component instanceof DateTimePickerComponent) {
-                            ((DateTimePickerComponent) ((ComponentBox) v).component).appearanceChanged();
                         }
                         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).appearanceChanged();
                     }
@@ -727,10 +726,13 @@ final class Mounter {
                     break;
                 case INPUT: input(b, objects); break;
                 case INPUT_VALUE: {
-                    View v = views.get(b.getInt());
+                    int id = b.getInt();
+                    View v = views.get(id);
                     String text = (String) objects[b.getInt()];
                     int count = b.getInt();
-                    if (v instanceof InputBox) ((InputBox) v).setValue(text, count);
+                    if (v instanceof InputBox && ((InputBox) v).setValue(text, count)) {
+                        staleValues.add(id);
+                    }
                     break;
                 }
                 case INPUT_CONTENT: {
@@ -811,12 +813,14 @@ final class Mounter {
             layoutAnimation = null;
         }
         created.clear();
+        staleValues.clear();
         finishNavigation();
         // Commands run before the navigation: a page's `focus()` in the
         // batch that pushes it finds the page placed only now, so it is
         // focused before the frame draws.
         if (pendingFocus.id() != 0) retryFocus();
         settleKeyboardLeaving();
+        reportMoves();
         outputs(Native.afterBatch(handle(), seq));
     }
 
@@ -1196,7 +1200,11 @@ final class Mounter {
         if (running != null) running.cancel();
         stopEffects(id);
         detach(v);
-        if (v instanceof ImageBox) cancelImage((ImageBox) v);
+        if (v instanceof ImageBox) {
+            cancelImage((ImageBox) v);
+            // Its bitmaps go with it, not when the view is collected.
+            ((ImageBox) v).setImage(null, 0);
+        }
         if (v instanceof WebBox) ((WebBox) v).destroy();
         if (v instanceof VideoBox) ((VideoBox) v).destroy();
         if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
@@ -1219,6 +1227,7 @@ final class Mounter {
         keyParents.delete(id);
         slops.remove(id);
         a11y.remove(id);
+        held.remove(id);
         if (accessibilityClicked == v) accessibilityClicked = null;
     }
 
@@ -1272,8 +1281,18 @@ final class Mounter {
             });
             if (running != null) running.cancel();
             layoutAnimators.put(id, a);
+            f.mover = a;
+            f.toTop = to[1];
+            f.toBottom = to[3];
+            a.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (f.mover == animation) f.mover = null;
+                }
+            });
             start(a, t);
         } else {
+            f.mover = null;
             f.left = to[0];
             f.top = to[1];
             f.right = to[2];
@@ -1714,6 +1733,15 @@ final class Mounter {
         v.setRotationX(d.rotateX);
         v.setRotationY(back * d.rotateY);
         setPerspective(v, d.perspective);
+        // A sticky cell's translation is where its scroll view pins it: pin it
+        // again over the style's. The first batch sets a cell's style after
+        // its sticky range, and a later style change (a header that changes
+        // its color while pinned) would put it back in the flow until the
+        // next scroll.
+        if (!stickyHosts.isEmpty() && v instanceof Node) {
+            ScrollBox host = stickyHosts.get(((Node) v).nodeId());
+            if (host != null) host.pinSticky();
+        }
         Decor backface = decor(v);
         if (backface != null) backface.applyBackface(v);
         Decor decor = decor(v);
@@ -2009,7 +2037,8 @@ final class Mounter {
     void outputs(float[] out) {
         if (out == null || out.length == 0) return;
         for (int i = 1; i + 2 < out.length; i += 3) {
-            View v = views.get(Float.floatToRawIntBits(out[i]));
+            int id = Float.floatToRawIntBits(out[i]);
+            View v = views.get(id);
             if (v == null) continue;
             float value = out[i + 2];
             int prop = (int) out[i + 1];
@@ -2024,57 +2053,202 @@ final class Mounter {
                 if (v instanceof CanvasBox) ((CanvasBox) v).setSlot(prop - CANVAS_ARG, value);
                 continue;
             }
+            if (prop <= LAST_LOOK) {
+                Held h = held.get(id);
+                if (!inSight(v)) {
+                    if (h == null) held.put(id, h = new Held());
+                    h.put(prop, value);
+                    listenForHeld();
+                    continue;
+                }
+                if (h != null) h.mask &= ~(1 << prop);
+            }
+            animated(v, id, prop, value);
+        }
+        if (held.size() > 0) showHeld();
+        if (out[0] != 0) host.requestFrames();
+        else reportMoves();
+    }
+
+    /**
+     * The view whose animated transform {@link #transform} is setting, or null. View's
+     * transform setters report a subtree change to accessibility whenever the value moves:
+     * set every frame, that is a content change event every 100 ms for as long as the
+     * animation runs (a looping spinner keeps a screen reader busy, and `uiautomator`
+     * never finds the window idle). As with the platform's own view animations, the frames
+     * report nothing: the NSH views on the way up hold the report ({@link #holdsReport}).
+     * The view keeps the change pending, and reports nothing else of its own meanwhile,
+     * until {@link #reportMoves} sends it: once the animations rest, and after each batch
+     * (where whatever else it shows changes).
+     */
+    View animating;
+    /** The views whose reports the frames held. */
+    private final java.util.ArrayList<View> moved = new java.util.ArrayList<>();
+
+    /**
+     * Whether a subtree change {@code source} reports is an animated frame's, held until
+     * {@link #reportMoves}. NSH's view groups ask before passing the report up.
+     */
+    boolean holdsReport(View source) {
+        if (animating == null) return false;
+        if (!moved.contains(source)) moved.add(source);
+        return true;
+    }
+
+    /** Sends the subtree changes the animated frames held, which also clears them on the views. */
+    void reportMoves() {
+        for (int i = 0; i < moved.size(); i++) {
+            View v = moved.get(i);
+            ViewParent parent = v.getParent();
+            // Detached since: attaching it again cleared the pending change.
+            if (parent != null && v.isAttachedToWindow()) {
+                parent.notifySubtreeAccessibilityStateChanged(v, v,
+                        android.view.accessibility.AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+            }
+        }
+        moved.clear();
+    }
+
+
+    /** The last property code of a view's look (alpha through a text's color, `animation.rs`). */
+    private static final int LAST_LOOK = 12;
+
+    /** A view's latest animated look properties while out of sight. */
+    private static final class Held {
+        /** Which properties hold a value (bit per code). */
+        int mask;
+        final float[] values = new float[LAST_LOOK + 1];
+
+        void put(int prop, float value) {
+            // A uniform scale (3) sets both axes: drop the single axes held before it.
+            if (prop == 3) mask &= ~((1 << 4) | (1 << 5));
+            values[prop] = value;
+            mask |= 1 << prop;
+        }
+    }
+
+    /**
+     * The latest animated look of the views out of sight, set once they come
+     * into sight. A view's look changing out of sight (a loop on a card
+     * scrolled away) would make the window draw a frame for nothing on every
+     * tick: HWUI redraws the window for any view that changes, seen or not.
+     */
+    private final SparseArray<Held> held = new SparseArray<>();
+    private final android.graphics.Rect sight = new android.graphics.Rect();
+    /** Sets the held values of the views come into sight before a frame draws (a scroll, a pop). */
+    private android.view.ViewTreeObserver.OnPreDrawListener heldListener;
+
+    /**
+     * Whether `v` may show: its parent is shown and partly on screen. The
+     * parent, not the view: a view moved out by its own transform would
+     * otherwise never move back in.
+     */
+    private boolean inSight(View v) {
+        if (!(v.getParent() instanceof View)) return true;
+        View parent = (View) v.getParent();
+        return parent.isShown() && parent.getGlobalVisibleRect(sight);
+    }
+
+    private void listenForHeld() {
+        if (heldListener != null) return;
+        heldListener = () -> {
+            showHeld();
+            return true;
+        };
+        host.getViewTreeObserver().addOnPreDrawListener(heldListener);
+    }
+
+    /** Sets the held values of the views now in sight. */
+    private void showHeld() {
+        for (int i = held.size() - 1; i >= 0; i--) {
+            Held h = held.valueAt(i);
+            int id = held.keyAt(i);
+            View v = views.get(id);
+            if (h.mask != 0 && v != null && !inSight(v)) continue;
+            held.removeAt(i);
+            if (v == null) continue;
+            for (int prop = 0; prop <= LAST_LOOK; prop++) {
+                if ((h.mask & (1 << prop)) != 0) animated(v, id, prop, h.values[prop]);
+            }
+        }
+        if (held.size() == 0 && heldListener != null) {
+            android.view.ViewTreeObserver observer = host.getViewTreeObserver();
+            if (observer.isAlive()) observer.removeOnPreDrawListener(heldListener);
+            heldListener = null;
+        }
+    }
+
+    /** Sets animated transform property `prop` of `v`, its accessibility report held ({@link #animating}). */
+    private void transform(View v, int prop, float value) {
+        animating = v;
+        try {
             switch (prop) {
-                case 0: v.setAlpha(Math.max(0, Math.min(1, value))); break;
                 case 1: v.setTranslationX((mirror(v) == 2 ? -1 : 1) * value * density); break;
                 case 2: v.setTranslationY(value * density); break;
                 case 3: v.setScaleX(mirror(v) != 0 ? -value : value); v.setScaleY(value); break;
                 case 4: v.setScaleX(mirror(v) != 0 ? -value : value); break;
                 case 5: v.setScaleY(value); break;
                 case 6: v.setRotation((mirror(v) == 2 ? -1 : 1) * value); break;
-                case 8:
-                case 9: {
-                    if ((int) out[i + 1] == 8) v.setRotationX(value);
-                    else v.setRotationY((mirror(v) == 2 ? -1 : 1) * value);
-                    Decor decor = decor(v);
-                    if (decor != null) decor.applyBackface(v);
-                    break;
-                }
-                case 10: setPerspective(v, value); break;
-                case 7: {
-                    Decor decor = decor(v);
-                    int color = Float.floatToRawIntBits(value);
-                    if (decor != null && decor.fill != color) {
-                        decor.fill = color;
-                        v.invalidate();
-                    }
-                    break;
-                }
-                case 11: {
-                    Decor decor = decor(v);
-                    int color = Float.floatToRawIntBits(value);
-                    if (decor != null && (decor.borderColors[0] != color || decor.borderColors[1] != color
-                            || decor.borderColors[2] != color || decor.borderColors[3] != color)) {
-                        java.util.Arrays.fill(decor.borderColors, color);
-                        v.invalidate();
-                    }
-                    break;
-                }
-                case 12:
-                    if (v instanceof TextBox) ((TextBox) v).setColor(true, Float.floatToRawIntBits(value));
-                    break;
-                case 15: {
-                    // A sticky cell sticks further in: its scroll view pins it again.
-                    int id = Float.floatToRawIntBits(out[i]);
-                    Float old = stickyOffsets.put(id, value * density);
-                    ScrollBox s = stickyHosts.get(id);
-                    if (s != null && (old == null || old != value * density)) s.pinSticky();
-                    break;
-                }
+                case 8: v.setRotationX(value); break;
+                case 9: v.setRotationY((mirror(v) == 2 ? -1 : 1) * value); break;
                 default: break;
             }
+        } finally {
+            animating = null;
         }
-        if (out[0] != 0) host.requestFrames();
+    }
+
+    /** Sets animated property `prop` of view `id`. */
+    private void animated(View v, int id, int prop, float value) {
+        switch (prop) {
+            case 0: v.setAlpha(Math.max(0, Math.min(1, value))); break;
+            case 1:
+            case 2:
+            case 3:
+            case 4:
+            case 5:
+            case 6:
+                transform(v, prop, value);
+                break;
+            case 8:
+            case 9: {
+                transform(v, prop, value);
+                Decor decor = decor(v);
+                if (decor != null) decor.applyBackface(v);
+                break;
+            }
+            case 10: setPerspective(v, value); break;
+            case 7: {
+                Decor decor = decor(v);
+                int color = Float.floatToRawIntBits(value);
+                if (decor != null && decor.fill != color) {
+                    decor.fill = color;
+                    v.invalidate();
+                }
+                break;
+            }
+            case 11: {
+                Decor decor = decor(v);
+                int color = Float.floatToRawIntBits(value);
+                if (decor != null && (decor.borderColors[0] != color || decor.borderColors[1] != color
+                        || decor.borderColors[2] != color || decor.borderColors[3] != color)) {
+                    java.util.Arrays.fill(decor.borderColors, color);
+                    v.invalidate();
+                }
+                break;
+            }
+            case 12:
+                if (v instanceof TextBox) ((TextBox) v).setColor(true, Float.floatToRawIntBits(value));
+                break;
+            case 15: {
+                // A sticky cell sticks further in: its scroll view pins it again.
+                Float old = stickyOffsets.put(id, value * density);
+                ScrollBox s = stickyHosts.get(id);
+                if (s != null && (old == null || old != value * density)) s.pinSticky();
+                break;
+            }
+            default: break;
+        }
     }
 
     // --- Navigation ----------------------------------------------------------
@@ -2341,19 +2515,13 @@ final class Mounter {
     /**
      * The activity goes, to be made again for a configuration change ({@link NshView#leaveActivity}): what the app
      * shows in windows of the activity's own goes off it now, or the activity would leak with them. Dialogs and
-     * alerts come back in {@link #enterWindows}; menus and date pickers close, as when the user leaves them.
+     * alerts come back in {@link #enterWindows}; menus close, as when the user leaves them.
      */
     void leaveWindows() {
         moving = true;
         movedKeyboard = fieldWithKeyboard();
         movedFocus = host.findFocus();
         SystemMenus.dismissOf(context);
-        for (int i = 0; i < views.size(); i++) {
-            View v = views.valueAt(i);
-            if (v instanceof ComponentBox && ((ComponentBox) v).component instanceof DateTimePickerComponent) {
-                ((DateTimePickerComponent) ((ComponentBox) v).component).closeDialog();
-            }
-        }
         java.util.ArrayList<java.util.function.Supplier<Runnable>> alerts = new java.util.ArrayList<>();
         for (int i = 0; i < dialogMoves.size(); i++) alerts.add(dialogMoves.valueAt(i));
         for (java.util.function.Supplier<Runnable> alert : alerts) movedDialogs.add(alert.get());
@@ -2899,7 +3067,7 @@ final class Mounter {
             case 15: clearJsResponder(); break;
             case 16: {
                 int start = b.getInt(), end = b.getInt();
-                if (v instanceof InputBox) ((InputBox) v).select(start, end);
+                if (v instanceof InputBox && !staleValues.contains(id)) ((InputBox) v).select(start, end);
                 break;
             }
             case 49: {
@@ -3048,23 +3216,6 @@ final class Mounter {
                 audio().command(b, objects);
                 break;
             }
-            case 58: {
-                // `encode.rs` `Command::Share`: the request, the title and the
-                // text (each after whether it is there), then the files.
-                Share.Request request = new Share.Request();
-                request.id = b.getInt();
-                boolean hasTitle = b.getInt() != 0;
-                String title = (String) objects[b.getInt()];
-                boolean hasText = b.getInt() != 0;
-                String text = (String) objects[b.getInt()];
-                request.title = hasTitle ? title : null;
-                request.text = hasText ? text : null;
-                request.files = new String[b.getInt()];
-                for (int i = 0; i < request.files.length; i++) request.files[i] = (String) objects[b.getInt()];
-                request.mounter = this;
-                Share.show(context, request);
-                break;
-            }
             case 26: {
                 int request = b.getInt();
                 String url = (String) objects[b.getInt()];
@@ -3177,13 +3328,6 @@ final class Mounter {
             }
             case 64: {
                 textLocale = java.util.Locale.forLanguageTag((String) objects[b.getInt()]);
-                // Date and time pickers show their values in it.
-                for (int i = 0; i < views.size(); i++) {
-                    View view = views.valueAt(i);
-                    if (view instanceof ComponentBox && ((ComponentBox) view).component instanceof DateTimePickerComponent) {
-                        ((DateTimePickerComponent) ((ComponentBox) view).component).textLocaleChanged();
-                    }
-                }
                 // Services keep copies of the nodes: those with state words read them again.
                 android.view.accessibility.AccessibilityManager manager = host.accessibility();
                 // Without a running service there is no copy to refresh.
@@ -3288,40 +3432,95 @@ final class Mounter {
      * keyboard is up: it shrinks as the window lays out above the keyboard.
      */
     private int shrinking = -1;
+    /**
+     * The keyboard's top edge on the screen, while what it covers in the
+     * surface's window waits for the app's layout ({@link #keyboardSettled}).
+     */
+    private int keyboardTop = Integer.MAX_VALUE;
+    private boolean keyboardSettling;
 
     /**
      * The software keyboard's top edge moved, in screen coordinates
-     * ({@code Integer.MAX_VALUE} when hidden): pads the scroll view around
-     * the focused input of the surface so it can clear the keyboard. A
-     * modal window lays its content out above the keyboard instead
+     * ({@code Integer.MAX_VALUE} when hidden). The scroll view around the
+     * focused input of the surface gets a bottom padding as high as what the
+     * keyboard covers of it once the app laid out for the keyboard's height:
+     * returns whether to wait for that ({@link #keyboardSettled}). A modal
+     * window lays its content out above the keyboard instead
      * ({@link ModalHost}), after this: its scroll view gets no padding and
      * reveals the input once it has shrunk ({@link #scrollShrank}).
      */
-    void keyboard(int screenTop) {
+    boolean keyboard(int screenTop) {
         ScrollBox scroll = focused == null ? null : scrollAround(focused);
         boolean hidden = screenTop == Integer.MAX_VALUE;
         if (avoided >= 0) {
             View previous = views.get(avoided);
             if (previous instanceof ScrollBox && (previous != scroll || hidden)) {
                 ((ScrollBox) previous).setContentPaddingBottom(0);
+                avoided = -1;
             }
-            avoided = -1;
         }
         shrinking = -1;
-        if (scroll == null || hidden) return;
+        keyboardSettling = false;
+        keyboardTop = screenTop;
+        if (scroll == null || hidden) return false;
         // Measured now, before the modal window's layout, the padding would
         // be what the keyboard covers of the content where it was, and it
         // would stay under the content once that is above the keyboard.
         if (scroll.getRootView() != host.getRootView()) {
             shrinking = scroll.id;
-            return;
+            return false;
         }
+        // The app may make room for the keyboard itself, in the batch it
+        // answers the keyboard's height with (a page padded by it): measured
+        // before that batch, the padding would be as high as the keyboard and
+        // stay once the scroll view is above it, room for the keyboard twice.
+        keyboardSettling = true;
+        return true;
+    }
+
+    /**
+     * The engine handled the keyboard's move in the surface's window, and the
+     * batch the app answered with, if any, is applied: pads the scroll view
+     * around the focused input by what the keyboard still covers of it where
+     * the app's layout puts it, and reveals the input.
+     */
+    void keyboardSettled() {
+        if (!keyboardSettling) return;
+        keyboardSettling = false;
+        ScrollBox scroll = focused == null ? null : scrollAround(focused);
+        if (scroll == null || scroll.getRootView() != host.getRootView()) return;
         int[] at = new int[2];
         scroll.getLocationOnScreen(at);
-        int covered = Math.max(0, at[1] + scroll.getHeight() - screenTop);
+        int covered = Math.max(0, at[1] + laidOutOffset(scroll) + laidOutHeight(scroll) - keyboardTop);
         scroll.setContentPaddingBottom(covered);
         avoided = scroll.id;
-        host.post(this::revealFocused);
+        revealFocused();
+    }
+
+    /**
+     * How far down the layout animations running now move {@code v} on the
+     * screen by the time they end (its own and its ancestors').
+     */
+    private static int laidOutOffset(View v) {
+        int dy = 0;
+        for (Object p = v; p instanceof View; p = ((View) p).getParent()) {
+            ViewGroup.LayoutParams lp = ((View) p).getLayoutParams();
+            if (lp instanceof Box.Frame && ((Box.Frame) lp).mover != null) {
+                Box.Frame f = (Box.Frame) lp;
+                dy += f.toTop - f.top;
+            }
+        }
+        return dy;
+    }
+
+    /** The height of {@code v} once its layout animation ends: the one the layout gave it. */
+    private static int laidOutHeight(View v) {
+        ViewGroup.LayoutParams lp = v.getLayoutParams();
+        if (lp instanceof Box.Frame && ((Box.Frame) lp).mover != null) {
+            Box.Frame f = (Box.Frame) lp;
+            return f.toBottom - f.toTop;
+        }
+        return v.getHeight();
     }
 
     /**
@@ -3342,7 +3541,9 @@ final class Mounter {
             ValueAnimator a = ValueAnimator.ofFloat(0, 1);
             a.setDuration(keyboardDuration);
             a.setInterpolator(keyboardInterpolator);
-            if (scroll.reveal(focused, margin, a)) {
+            // Where the layout puts the scroll view: it may still be
+            // moving there with the keyboard.
+            if (scroll.reveal(focused, margin, laidOutHeight(scroll) - scroll.getHeight(), a)) {
                 a.start();
                 keyboardAligned(a);
             }

@@ -13,11 +13,19 @@
 //! NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 //! ```
 #[cfg(target_os = "macos")]
+mod backdrop_text;
+#[cfg(target_os = "macos")]
+mod blur_focus;
+#[cfg(target_os = "macos")]
 mod canvas_bounds;
+#[cfg(target_os = "macos")]
+mod canvas_tiles;
 #[cfg(target_os = "macos")]
 mod clamped_scroll;
 #[cfg(target_os = "macos")]
 mod deleted_scroll;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod deleted_tracking;
 #[cfg(target_os = "macos")]
 mod download_redirect;
 #[cfg(target_os = "macos")]
@@ -35,6 +43,8 @@ mod gpu_view;
 #[cfg(target_os = "macos")]
 mod hover_cursor;
 #[cfg(target_os = "macos")]
+mod image_natural_size;
+#[cfg(target_os = "macos")]
 mod image_placeholder;
 #[cfg(target_os = "macos")]
 mod ime;
@@ -51,6 +61,8 @@ mod input_hidden;
 #[cfg(target_os = "macos")]
 mod input_line_height;
 #[cfg(target_os = "macos")]
+mod input_press;
+#[cfg(target_os = "macos")]
 mod input_restyle;
 #[cfg(target_os = "macos")]
 mod input_tab_stops;
@@ -60,6 +72,8 @@ mod input_wheel_chain;
 mod keyboard;
 #[cfg(target_os = "macos")]
 mod keymap_ime;
+#[cfg(target_os = "macos")]
+mod layout_animation_bench;
 #[cfg(target_os = "macos")]
 mod mask_corners;
 #[cfg(target_os = "macos")]
@@ -71,13 +85,19 @@ mod modal_fade;
 #[cfg(target_os = "macos")]
 mod modal_focus;
 #[cfg(target_os = "macos")]
+mod momentum_bounce;
+#[cfg(target_os = "macos")]
 mod mount;
+#[cfg(target_os = "macos")]
+mod multi_view;
 #[cfg(target_os = "macos")]
 mod navigation_unmount;
 #[cfg(target_os = "macos")]
 mod nested_bounce;
 #[cfg(target_os = "macos")]
 mod nested_run_loop;
+#[cfg(target_os = "macos")]
+mod presenting;
 #[cfg(target_os = "macos")]
 mod press_momentum;
 #[cfg(target_os = "macos")]
@@ -103,13 +123,19 @@ mod text_view_selection;
 #[cfg(target_os = "macos")]
 mod title_bar;
 #[cfg(target_os = "macos")]
+mod tray_access;
+#[cfg(target_os = "macos")]
 mod tray_owner;
+#[cfg(target_os = "macos")]
+mod unbound_animation;
 #[cfg(target_os = "macos")]
 mod web_file_input;
 #[cfg(target_os = "macos")]
 mod web_load_wait;
 #[cfg(target_os = "macos")]
 mod window_alert;
+#[cfg(target_os = "macos")]
+mod window_blur;
 #[cfg(target_os = "macos")]
 mod window_dialog;
 #[cfg(target_os = "macos")]
@@ -118,6 +144,8 @@ mod window_frames;
 mod window_hover;
 #[cfg(target_os = "macos")]
 mod window_layout;
+#[cfg(target_os = "macos")]
+mod window_mode_layout;
 #[cfg(target_os = "macos")]
 mod window_press;
 #[cfg(target_os = "macos")]
@@ -128,7 +156,9 @@ fn main() {
     } else {
         #[cfg(target_os = "macos")]
         {
-            if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
+            if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
+                layout_animation_bench::run();
+            } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
                 tap_feedback::run();
             } else if std::env::var_os("NSH_TEXT_VIEW_SELECTION_CHECK_ONLY").is_some() {
                 text_view_selection::run();
@@ -144,6 +174,8 @@ fn main() {
                 implicit_quit::run();
             } else if std::env::var_os("NSH_TITLE_BAR_CHECK_ONLY").is_some() {
                 title_bar::run();
+            } else if std::env::var_os("NSH_BACKDROP_TEXT_CHECK_ONLY").is_some() {
+                backdrop_text::run();
             } else if std::env::var_os("NSH_MODAL_FADE_CHECK_ONLY").is_some() {
                 modal_fade::run();
             } else if std::env::var_os("NSH_MODAL_FOCUS_CHECK_ONLY").is_some() {
@@ -175,6 +207,11 @@ fn main() {
             } else if std::env::var_os("NSH_TRAY_OWNER_CHECK_ONLY").is_some() {
                 window_press::run();
                 tray_owner::run();
+            } else if std::env::var_os("NSH_TRAY_ACCESS_CHECK_ONLY").is_some() {
+                window_press::run();
+                tray_access::run();
+            } else if std::env::var_os("NSH_MULTI_VIEW_CHECK_ONLY").is_some() {
+                multi_view::run();
             } else if std::env::var_os("NSH_MOUNT_CHECK_ONLY").is_some() {
                 mount::run();
             } else if std::env::var_os("NSH_WINDOW_DIALOG_CHECK_ONLY").is_some() {
@@ -191,14 +228,20 @@ fn main() {
                 input_baseline::run();
             } else if std::env::var_os("NSH_INPUT_FOCUS_CHECK_ONLY").is_some() {
                 input_focus::run();
+            } else if std::env::var_os("NSH_IMAGE_NATURAL_SIZE_CHECK_ONLY").is_some() {
+                image_natural_size::run();
             } else if std::env::var_os("NSH_IMAGE_PLACEHOLDER_CHECK_ONLY").is_some() {
                 image_placeholder::run();
             } else if std::env::var_os("NSH_INPUT_CLIP_CHECK_ONLY").is_some() {
                 input_clip::run();
+            } else if std::env::var_os("NSH_INPUT_PRESS_CHECK_ONLY").is_some() {
+                input_press::run();
             } else if std::env::var_os("NSH_INPUT_RESTYLE_CHECK_ONLY").is_some() {
                 input_restyle::run();
             } else if std::env::var_os("NSH_REMOVED_FOCUS_CHECK_ONLY").is_some() {
                 removed_focus::run();
+            } else if std::env::var_os("NSH_BLUR_FOCUS_CHECK_ONLY").is_some() {
+                blur_focus::run();
             } else if std::env::var_os("NSH_INPUT_HIDDEN_CHECK_ONLY").is_some() {
                 input_hidden::run();
             } else if std::env::var_os("NSH_INPUT_LINE_HEIGHT_CHECK_ONLY").is_some() {
@@ -226,6 +269,11 @@ fn main() {
                 clamped_scroll::run();
             } else if std::env::var_os("NSH_DELETED_SCROLL_CHECK_ONLY").is_some() {
                 deleted_scroll::run();
+            } else if std::env::var_os("NSH_DELETED_TRACKING_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                deleted_tracking::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("deleted_tracking needs --features dev");
             } else if std::env::var_os("NSH_REFRESH_DISMISS_CHECK_ONLY").is_some() {
                 refresh_dismiss::run();
             } else if std::env::var_os("NSH_DOWNLOAD_REDIRECT_CHECK_ONLY").is_some() {
@@ -246,16 +294,30 @@ fn main() {
                 canvas_bounds::run_scale();
             } else if std::env::var_os("NSH_CANVAS_BOUNDS_CHECK_ONLY").is_some() {
                 canvas_bounds::run();
+            } else if std::env::var_os("NSH_CANVAS_TILES_CHECK_ONLY").is_some() {
+                canvas_tiles::run();
             } else if std::env::var_os("NSH_MASK_CORNERS_CHECK_ONLY").is_some() {
                 mask_corners::run();
             } else if std::env::var_os("NSH_HOVER_CURSOR_CHECK_ONLY").is_some() {
                 hover_cursor::run();
+            } else if std::env::var_os("NSH_WINDOW_BLUR_CHECK_ONLY").is_some() {
+                window_blur::run();
+            } else if std::env::var_os("NSH_WINDOW_HOVER_CHECK_ONLY").is_some() {
+                window_hover::run();
             } else if std::env::var_os("NSH_NESTED_BOUNCE_CHECK_ONLY").is_some() {
                 nested_bounce::run();
             } else if std::env::var_os("NSH_PRESS_MOMENTUM_CHECK_ONLY").is_some() {
                 press_momentum::run();
+            } else if std::env::var_os("NSH_MOMENTUM_BOUNCE_CHECK_ONLY").is_some() {
+                momentum_bounce::run();
             } else if std::env::var_os("NSH_NESTED_RUN_LOOP_CHECK_ONLY").is_some() {
                 nested_run_loop::run();
+            } else if std::env::var_os("NSH_WINDOW_MODE_LAYOUT_CHECK_ONLY").is_some() {
+                window_mode_layout::run();
+            } else if std::env::var_os("NSH_PRESENTING_CHECK_ONLY").is_some() {
+                presenting::run();
+            } else if std::env::var_os("NSH_UNBOUND_ANIMATION_CHECK_ONLY").is_some() {
+                unbound_animation::run();
             } else {
                 quit_requests::run();
                 #[cfg(feature = "js")]
@@ -274,38 +336,49 @@ fn main() {
                 gpu_view::run();
                 canvas_bounds::run();
                 canvas_bounds::run_scale();
+                canvas_tiles::run();
                 mask_corners::run();
                 menu_labels::run();
                 menu_lifetime::run();
                 file_panels::run();
                 web_file_input::run();
                 tray_owner::run();
+                tray_access::run();
+                window_blur::run();
                 window_frames::run();
                 window_layout::run();
+                window_mode_layout::run();
+                presenting::run();
                 keyboard::run();
                 ime::run();
                 input_hidden::run();
                 input_tab_stops::run();
                 input_clip::run();
+                image_natural_size::run();
                 image_placeholder::run();
                 fitting_input::run();
                 input_focus::run();
                 input_baseline::run();
                 input_line_height::run();
                 input_restyle::run();
+                input_press::run();
                 removed_focus::run();
+                blur_focus::run();
                 focus_selection::run();
                 text_view_selection::run();
                 fps_collapse::run();
                 scaled_input::run();
                 zoom::run();
                 deleted_scroll::run();
+                #[cfg(feature = "dev")]
+                deleted_tracking::run();
                 refresh_dismiss::run();
                 clamped_scroll::run();
                 scroll_indicator_layout::run();
                 download_redirect::run();
                 web_load_wait::run();
                 mount::run();
+                multi_view::run();
                 // Last: it makes the process an accessory app.
                 embedded_scroll::run();
                 input_wheel_chain::run();
@@ -313,9 +386,12 @@ fn main() {
                 selection_keys::run();
                 nested_bounce::run();
                 nested_run_loop::run();
-                // Last: it leaves the app an accessory, never activated.
+                backdrop_text::run();
+                // Last: they leave the app an accessory, never activated.
                 press_momentum::run();
+                momentum_bounce::run();
                 tap_feedback::run();
+                unbound_animation::run();
             }
         }
     }
