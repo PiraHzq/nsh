@@ -254,6 +254,18 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 resize_mode,
                 options,
             } => {
+                let transient_flags = i32::from(
+                    source
+                        .as_ref()
+                        .and_then(|s| s.data.as_ref())
+                        .is_some_and(|d| d.rgba().is_some()),
+                ) | (i32::from(
+                    options
+                        .placeholder
+                        .as_ref()
+                        .and_then(|s| s.data.as_ref())
+                        .is_some_and(|d| d.rgba().is_some()),
+                ) << 1);
                 e.int(IMAGE);
                 e.int(id as i32);
                 match source {
@@ -281,6 +293,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     e.int(i32::from(axis.from_end) | fraction);
                     e.float(value);
                 }
+                e.int(transient_flags);
             }
             MountItem::ScrollConfig {
                 id,
@@ -1839,8 +1852,8 @@ fn input(e: &mut Encoded, c: &InputConfig) {
     e.bool(c.caret_hidden);
     // `pasteBehavior`: whether a paste inserts its text.
     e.bool(c.paste_behavior == nsh_core::PasteBehavior::Insert);
-    // `pasteMaxSize` in bytes (-1: none); a Java array holds at most
-    // `i32::MAX` bytes, so a larger limit reads what the heap holds.
+    // `pasteMaxSize` in bytes (-1: none), an `int`: a larger limit, as
+    // none, reads at most `i32::MAX` bytes.
     e.int(
         c.paste_max_size
             .map_or(-1, |max| max.min(i32::MAX as u64) as i32),

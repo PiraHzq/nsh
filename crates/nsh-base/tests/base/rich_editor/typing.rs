@@ -651,6 +651,98 @@ fn on_macos_typing_after_a_caret_the_app_placed_follows_the_caret() {
     see(&mut app, "Sel 9-9");
 }
 
+/// On macOS the 8-byte sink context trims a three-character CJK line ("一二三",
+/// 9 UTF-8 bytes) to "二三" when the caret moves there. A Backspace then sets
+/// the sink to "一二", but if the next character arrives before that update
+/// applies, the platform reports "二三四" extending the intermediate "二三"
+/// context rather than the initial empty sink.
+#[test]
+fn on_macos_backspace_then_text_after_caret_move_preserves_cjk_text() {
+    let mut app = start_on(paragraphs(&["一二三"]), Os::MacOs, true);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 4-4");
+    assert_eq!(sink(&app).as_deref(), Some("二三"));
+
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &doc("一二"));
+    sink_text(&mut app, "二三四");
+    see(&mut app, &doc("一二四"));
+}
+
+/// Same repeated `empty_sink` race when the sink held non-empty text before
+/// the caret moved onto "一二三": falling back to `set = "一二"` against
+/// "二三四" would delete "一二" and leave "二三四" instead of "一二四".
+#[test]
+fn on_macos_backspace_then_text_after_prior_edit_preserves_cjk_text() {
+    let mut app = start_on(paragraphs(&["你好", "一二三"]), Os::MacOs, true);
+    focus(&mut app);
+    sink_text(&mut app, "！");
+    see(&mut app, &doc("！你好|一二三"));
+    keys(&mut app, &["down", "end"]);
+    assert_eq!(sink(&app).as_deref(), Some("二三"));
+
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &doc("！你好|一二"));
+    sink_text(&mut app, "二三四");
+    see(&mut app, &doc("！你好|一二四"));
+}
+
+/// On macOS, CGEvent-based input methods and text expanders (such as OpenKey,
+/// EVKey, GoTiengViet, Espanso, and Raycast Snippets) post synthetic
+/// Backspaces (consumed by the keymap) followed immediately by replacement
+/// Unicode text. When a prior edit triggered an 8-byte context refill
+/// ("ake sủ") that the platform already applied before the next Backspace
+/// reset the sink to "make s", the replacement extends "ake sủ" ("ake sủuẻ")
+/// and must not diff against "make s" (which would delete "make s" and
+/// resurrect the deleted character).
+#[test]
+fn on_macos_cgevent_ime_backspace_then_text_across_context_refill_preserves_prefix() {
+    let mut app = start_on(paragraphs(&[""]), Os::MacOs, true);
+    focus(&mut app);
+    sink_text(&mut app, "make su");
+    see(&mut app, &doc("make su"));
+
+    // Typing 'r': Backspace consumed by keymap, then 'ủ' arrives before empty_sink applies.
+    keys(&mut app, &["backspace"]);
+    sink_text(&mut app, "make suủ");
+    see(&mut app, &doc("make sủ"));
+    // "make sủ" is 9 UTF-8 bytes; macOS context refill trims the sink to its last 8 bytes.
+    assert_eq!(sink(&app).as_deref(), Some("ake sủ"));
+
+    // Typing 'e': Backspace deletes 'ủ' (doc -> "make s", 6 bytes), then 'uẻ' lands
+    // in the platform sink that already applied the "ake sủ" refill.
+    keys(&mut app, &["backspace"]);
+    sink_text(&mut app, "ake sủuẻ");
+    see(&mut app, &doc("make suẻ"));
+    assert_eq!(sink(&app).as_deref(), Some("ke suẻ"));
+
+    // Typing ' ': 3 Backspaces restore "sure " while the platform still holds "ke suẻ".
+    keys(&mut app, &["backspace", "backspace", "backspace"]);
+    sink_text(&mut app, "ke suẻsure");
+    see(&mut app, &doc("make sure"));
+    sink_text(&mut app, "ke suẻsure ");
+    see(&mut app, &doc("make sure "));
+}
+
+/// Companion to the CGEvent IME test above: if the second Backspace +
+/// replacement arrives before the platform even applied the "ake sủ" refill,
+/// the sink still extends "make suủ" and must also produce "make suẻ".
+#[test]
+fn on_macos_cgevent_ime_when_platform_drops_intermediate_refill() {
+    let mut app = start_on(paragraphs(&[""]), Os::MacOs, true);
+    focus(&mut app);
+    sink_text(&mut app, "make su");
+    keys(&mut app, &["backspace"]);
+    sink_text(&mut app, "make suủ");
+    see(&mut app, &doc("make sủ"));
+
+    // Platform never applied "ake sủ" refill; 'uẻ' appends to "make suủ".
+    keys(&mut app, &["backspace"]);
+    sink_text(&mut app, "make suủuẻ");
+    see(&mut app, &doc("make suẻ"));
+}
+
 // Placeholder and read-only.
 
 #[test]
@@ -885,9 +977,12 @@ fn start_configured(doc: Value, placeholder: Option<&str>, editable: bool) -> He
     app
 }
 
-/// iOS deletes in the sink as UIKit says it does: the key press first,
-/// with the range of the sink's text the deletion takes (UTF-16), then the
-/// sink's text without it. Sent to every node, as [`compose`] is.
+/// iOS deletes in the sink as UIKit reports it, in its order: the key
+/// press with the range of the sink's text the deletion takes (UTF-16,
+/// `shouldChangeTextInRange:`), the sink's own caret at the range's start
+/// (`textViewDidChangeSelection:`), then the sink's text without the range
+/// (`textViewDidChange:`). The engine can run a turn between the caret and
+/// the text, and does here. Sent to every node, as [`compose`] is.
 fn sink_delete(app: &mut Headless, start: u32, end: u32, text: &str) {
     for id in 1..4096 {
         app.engine().control().dispatch_event(
@@ -900,6 +995,9 @@ fn sink_delete(app: &mut Headless, start: u32, end: u32, text: &str) {
             ]),
         );
     }
+    // The caret, then a turn: `sink_caret` waits until the timers it
+    // started without a delay have run.
+    sink_caret(app, start);
     sink_text(app, text);
 }
 
@@ -922,6 +1020,78 @@ fn on_ios_a_delete_after_the_trackpad_takes_the_character_before_the_caret() {
     sink_delete(&mut app, 1, 2, "hlo");
     see(&mut app, &doc("hlo"));
     see(&mut app, "Sel 2-2");
+}
+
+/// On Android, Gboard's space-bar cursor control moves the input's caret
+/// only through text the input holds: the sink holds the text before the
+/// caret there too, and the editor's caret follows the sink's.
+#[test]
+fn on_android_the_space_bar_moves_the_caret_through_the_sink() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Android, false);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    assert_eq!(sink(&app).as_deref(), Some("hello"));
+    sink_caret(&mut app, 3);
+    see(&mut app, "Sel 4-4");
+    sink_caret(&mut app, 4);
+    see(&mut app, "Sel 5-5");
+    sink_text(&mut app, "hellxo");
+    see(&mut app, &doc("hellxo"));
+}
+
+/// The keyboard's trackpad can put the sink's caret at the start of the
+/// text it holds (UIKit's own floating cursor does as it starts), and the
+/// editor's caret follows. A letter typed there goes in once: the caret was
+/// read in the value the sink was set to, which the platform holds, not in
+/// the text it held before (nothing), read against which all of "ahello"
+/// was typed.
+#[test]
+fn on_ios_typing_where_the_trackpad_took_the_caret_to_the_sinks_start() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    assert_eq!(sink(&app).as_deref(), Some("hello"));
+    sink_caret(&mut app, 0);
+    see(&mut app, "Sel 1-1");
+    sink_text(&mut app, "ahello");
+    see(&mut app, &doc("ahello"));
+    see(&mut app, "Sel 2-2");
+}
+
+/// Gboard's space bar on Android, to the start of the text the sink holds:
+/// as after iOS's trackpad, what is typed there goes in once.
+#[test]
+fn on_android_typing_where_the_space_bar_took_the_caret_to_the_sinks_start() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Android, false);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    sink_caret(&mut app, 0);
+    see(&mut app, "Sel 1-1");
+    sink_text(&mut app, "ahello");
+    see(&mut app, &doc("ahello"));
+    see(&mut app, "Sel 2-2");
+}
+
+/// The user types before the value the sink was set to arrives: the
+/// platform drops the value and edits the text it held (nothing here).
+/// The edit's caret comes before its text and, read in the value set, is a
+/// move back, to after the "h". The editor waits for the text rather than
+/// follow it: the letter goes in at the editor's caret, not after the "h",
+/// and is not read against the value set with the caret there, which would
+/// take "hello" with it.
+#[test]
+fn on_ios_typing_before_the_sinks_value_arrives_moves_no_caret() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    assert_eq!(sink(&app).as_deref(), Some("hello"));
+    sink_caret_then_later_text(&mut app, 1, "a");
+    see(&mut app, &doc("helloa"));
+    see(&mut app, "Sel 7-7");
 }
 
 /// A platform that does not say where it deleted: the text is still the
@@ -970,6 +1140,61 @@ fn on_ios_a_held_delete_with_its_ranges() {
     see(&mut app, &doc("hi "));
     see(&mut app, "Sel 4-4");
     assert_eq!(sink(&app).as_deref(), Some("hi you"));
+}
+
+/// UIKit reports the caret a deletion leaves, at its start, before the
+/// deletion's text, and the engine can run a turn between them (as
+/// [`sink_delete`] does): that caret is the deletion's own, not a move to
+/// follow. Each Delete takes the character before the caret, "abcd|" to
+/// "abc|" to "ab|", and the sink is not set again (followed, the caret
+/// stepped back over the "d" first, and the Delete took the "c": "ab|d").
+#[test]
+fn on_ios_a_delete_takes_the_character_before_the_caret() {
+    let mut app = start_on(paragraphs(&["abcd"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 4]);
+    see(&mut app, "Sel 5-5");
+    assert_eq!(sink(&app).as_deref(), Some("abcd"));
+    sink_delete(&mut app, 3, 4, "abc");
+    see(&mut app, &doc("abc"));
+    see(&mut app, "Sel 4-4");
+    sink_delete(&mut app, 2, 3, "ab");
+    see(&mut app, &doc("ab"));
+    see(&mut app, "Sel 3-3");
+    assert_eq!(sink(&app).as_deref(), Some("abcd"));
+}
+
+/// The same in Chinese text: "你好呀|" to "你好|" (it was "你|呀").
+#[test]
+fn on_ios_a_delete_takes_the_chinese_character_before_the_caret() {
+    let mut app = start_on(paragraphs(&["你好呀"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 3]);
+    see(&mut app, "Sel 4-4");
+    assert_eq!(sink(&app).as_deref(), Some("你好呀"));
+    sink_delete(&mut app, 2, 3, "你好");
+    see(&mut app, &doc("你好"));
+    see(&mut app, "Sel 3-3");
+}
+
+/// A held Delete, each deletion UIKit repeats reported as one Delete's is:
+/// it deletes back from the caret, one character after another, and the
+/// sink is left as the platform holds it (setting it would end the
+/// repeat). "bxcdefgh|" ends as "bx|" (a held Delete left "|xdfh").
+#[test]
+fn on_ios_a_held_delete_deletes_back_from_the_caret() {
+    let line = "bxcdefgh";
+    let mut app = start_on(paragraphs(&[line]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 8]);
+    see(&mut app, "Sel 9-9");
+    for end in (3..=8).rev() {
+        let rest = &line[..end as usize - 1];
+        sink_delete(&mut app, end - 1, end, rest);
+        see(&mut app, &doc(rest));
+        see(&mut app, &format!("Sel {end}-{end}"));
+    }
+    assert_eq!(sink(&app).as_deref(), Some(line));
 }
 
 /// An editor whose ref's `setDocJson` a press on `replace` runs with an

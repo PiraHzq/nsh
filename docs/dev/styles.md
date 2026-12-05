@@ -125,7 +125,9 @@
   preflight). Such a utility is parsed with the light and the dark values as arbitrary ones (two rules of its rank
   when they differ, so it follows the appearance with no `dark:`) and depends on `deps::THEME`. A number becomes
   a length in pixels (`[12px]`), except to the utilities that take a factor (`scale-*`, `takes_factor`) and after a
-  `number:` hint, where it stays bare (`scale-(--press)` is `scale-[0.97]`). When the design
+  `number:` hint, where it stays bare (`scale-(--press)` is `scale-[0.97]`). A `var(--name)` inside an arbitrary
+  value is replaced the same way (`rounded-[var(--radius)]` is `rounded-[12px]`); other functions there stay as
+  written. When the design
   tokens the app draws with change (`Core::set_tokens`, `set_host_tokens`; a host's keep the app's names they lack,
   `Tokens::over`), `Core::class_tokens_changed` drops the cached strings that name tokens and resolves
   their nodes (and the app's classes on Rust components) again; when the names change, every class.
@@ -251,7 +253,9 @@
   inside it, so `class="text-white"` on a button styles its label. So do its `whitespace-*` / `text-wrap` / `text-nowrap` / `text-pretty`
   (and `truncate`'s no wrapping; typed `.whitespace_nowrap()` / `.whitespace_normal()` / `.text_pretty()`, which have no
   style key) and `select-*` classes, as CSS's `white-space` and `user-select: auto` (`Core::inherited_text_props`:
-  the text's own, else the nearest view's that says; `select-auto` says none, so it takes the view's). Inset padding / margin (set by Rust
+  the text's own, else the nearest view's that says; `select-auto` says none, so it takes the view's). As in CSS,
+  a `nowrap` text that clips and sets an ellipsis is clamped to one line like `truncate` (`Core::rebuild_text`).
+  Inset padding / margin (set by Rust
   components with `.inset_padding(..)` / `.inset_margin(..)`) and `env()` terms ("Environment variables") are added to the resolved padding / margin, so classes and
   styles keep their own.
 - **Effects** (styles and classes; `effects.rs`): `boxShadow` (CSS syntax, several, `inset`; also `shadow-*` / `ring-*`; a style also takes its layers, `[{ x, y, blur, spread, color, inset }]`, which `nsh-js`'s `shadow_list` writes as the same CSS, so both forms mean one thing),
@@ -308,7 +312,7 @@
   `UIVisualEffectView` (a system material at a fraction: an approximation), text decorations other than solid single lines are
   drawn by `TextView`. Android: `Decor` draws shadows, gradients and outlines; filters are `RenderEffect`s (API 31+; below, only
   color filters through a layer paint), blend modes a layer paint (API 29+), transitions / keyframes `ValueAnimator`s,
-  backdrop blur (API 31+) a `RenderNode` recorded before each frame with what lies behind the view (`Backdrop.java`: each
+  backdrop blur (API 31+) a `RenderNode` recorded (through a `Picture`, again only after something behind changed) with what lies behind the view (`Backdrop.java`: each
   ancestor's background and the siblings drawn before the next ancestor, never the view itself; at the size where the
   blur's deviation is 4 px, nothing off screen) and blurred by a `RenderEffect`, drawn stretched and clipped under the
   view's background; box shadows are drawn once into small bitmaps and stretched in slices (`Decor.drawCachedShadow`).

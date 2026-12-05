@@ -91,6 +91,8 @@ pub struct SheetProps {
     /// The inline style of the grabber, over its classes.
     #[prop(default)]
     pub grabber_style: Prop<Style>,
+    /// Decoration inside the grabber, separate from its touch and accessibility frame.
+    pub grabber_content: Prop<Option<Slot>>,
     /// What screen readers call the grabber.
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What shows at the bottom of the panel, after the content (an input
@@ -270,7 +272,11 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
             let backdrop = overlay()
                 .inset_0()
                 .bind_opacity(&fade)
+                // The pointer's alone: no stop of Tab, and nothing for
+                // assistive technologies (an unnamed button), which close
+                // the sheet with Escape, a swipe or its own controls.
                 .focusable(false)
+                .accessibility_elements_hidden(true)
                 .app_class(props.backdrop_class)
                 .inline_style(props.backdrop_style)
                 .on_press(move || {
@@ -443,6 +449,7 @@ struct Detents {
     detent: Prop<Option<SheetDetent>>,
     grabber_class: Prop<Option<SharedString>>,
     grabber_style: Prop<Style>,
+    grabber_content: Prop<Option<Slot>>,
     grabber_label: Prop<Option<SharedString>>,
     cx: Scope<SheetEvent>,
     motion: SheetMotion,
@@ -515,6 +522,7 @@ impl Detents {
             detent,
             grabber_class: props.grabber_class,
             grabber_style: props.grabber_style,
+            grabber_content: props.grabber_content,
             grabber_label: props.grabber_accessibility_label,
             cx,
             motion,
@@ -857,6 +865,7 @@ impl Detents {
                 _ => {}
             })
             .on_press(move || self.cycle())
+            .child(self.grabber_content.place(|content| content))
     }
 }
 

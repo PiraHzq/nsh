@@ -123,7 +123,7 @@ Scrolling does not report a change; use `onScroll` for the offset.
 On iOS and Android the editor selects as the platform's own text views do. A long press selects the word under the
 finger, and moving the finger after it extends the selection by whole words; a long press on blank space places the
 caret. A double tap selects a word, a triple tap the paragraph. The selection a touch made has a handle at each end
-(`selectionHandle`, a dot in the theme's `primary`), which the finger drags to move that end. When the finger lifts,
+(`selectionHandle`, a dot in the theme's `primary`; on iOS it ends a stem of the same color along the end's line), which the finger drags to move that end. When the finger lifts,
 the system's edit menu opens over the selection with Cut, Copy, Paste and Select All; a tap on the selection opens it
 again, and a tap on the caret opens Paste and Select All. The menu offers only what applies: Select All is left out
 once everything is selected, and a read-only editor offers Copy and Select All. Each action is a transaction of the editor, so the
@@ -157,6 +157,20 @@ import { InputAccessoryView } from "nsh/mobile";
 ```
 
 Input accessories are iOS's; elsewhere the editor shows none.
+
+### Corrections and capitals
+
+`autoCorrect` and `autoCapitalize` (Rust `.auto_correct(true)`, `.auto_capitalize(AutoCapitalize::Sentences)`) are an
+[`Input`](./input.md)'s props of the same names, set on the input the editor types with. Both are off by default,
+since a document may hold code and identifiers. Turn them on for an editor of prose, such as notes or a message:
+
+```tsx
+<RichEditor editor={editor} autoCorrect autoCapitalize="sentences" />
+```
+
+With `autoCorrect` the keyboard corrects what is typed as it does in an `Input`, and a soft keyboard shows its
+suggestions; a word it replaces is replaced in the document. `autoCapitalize` takes `"none"`, `"sentences"`, `"words"`
+or `"characters"`; with `"sentences"` a soft keyboard starts each sentence and each new block with a capital.
 
 ### Bubble menu
 

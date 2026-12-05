@@ -132,6 +132,10 @@ function setAriaAttribute(el, name, value) {
  * links and `web={{ element }}` values). */
 const NATIVE_STOPS = "a[href], button, input, select, textarea, summary, [contenteditable]";
 
+/** Elements that can be Tab stops (`trapTab`, `overlayTab`): those with a
+ * `tabindex` of 0 or more among them are. */
+const TAB_STOPS = "[tabindex], input, textarea, select, button, [contenteditable]";
+
 /**
  * The HTML element a view or text is drawn as, from what its props say it
  * is: a heading (`role="header"`, `h1` to `h6` by `accessibilityLevel`,
@@ -166,6 +170,11 @@ const BAR_HOLD = 700;
  * starts over every time a command retargets it, which a list does as it
  * measures the rows the scroll passes. */
 const SCROLL_MS = 300;
+/** The browser's momentum or a snap moves (the test agent's `animating`)
+ * while its scroll events come at most this far apart, for this long at
+ * most: browsers without `scrollend` never end it. */
+const MOMENTUM_QUIET_MS = 250;
+const MOMENTUM_MOST_MS = 5000;
 
 /* Keyframe animations (animate-spin, -ping, -pulse, -bounce) run with
    animation-composition: add: their transforms follow the view's own (as the
@@ -234,7 +243,12 @@ function sameOrigin(src) {
 /** `logo@2x.png` → 2: the pixel density a file name declares, 1 without
  * (`nsh_core::image::loader::density`). */
 function imageDensity(uri) {
-  const name = String(uri).split(/[/\\]/).pop();
+  let s = String(uri);
+  if (s.startsWith("http://") || s.startsWith("https://")) {
+    const cut = s.search(/[?#]/);
+    if (cut >= 0) s = s.slice(0, cut);
+  }
+  const name = s.split(/[/\\]/).pop();
   const dot = name.lastIndexOf(".");
   const stem = dot < 0 ? name : name.slice(0, dot);
   const at = stem.lastIndexOf("@");
@@ -676,6 +690,12 @@ function clipChars(text, max) {
   return text.slice(0, end);
 }
 
+/** Selects `field`'s text. An email field has no ranges, and throws on one: all of it, or nothing. */
+function setFieldSelection(field, start, end) {
+  if (field.type !== "email") field.setSelectionRange(start, end);
+  else if (start === 0 && end === field.value.length) field.select();
+}
+
 /**
  * The key of a key event as `nsh_key` takes it (-1: none): the character
  * it types without modifiers, or, when Shift or Option change it or the
@@ -694,6 +714,15 @@ function keyCode(e) {
   if (/^Key[A-Z]$/.test(c)) return c.charCodeAt(3) + 32;
   if (/^(Digit|Numpad)[0-9]$/.test(c)) return c.charCodeAt(c.length - 1);
   return CODE_CHARS[c]?.charCodeAt(0) ?? -1;
+}
+
+/**
+ * Whether an input method takes key event `e`. Safari clears `isComposing`
+ * before the Return or Escape that ends a composition; only its 229 tells.
+ * Android's keyboards send 229 for other keys too, outside a composition.
+ */
+function composes(e) {
+  return e.isComposing || (e.keyCode === 229 && (e.key === "Enter" || e.key === "Escape"));
 }
 
 /**
@@ -806,6 +835,19 @@ function cssClass(text, weight = 2) {
   return name;
 }
 
+/** Marks `el`'s inline transform as transiently owned by navigation/modal motion. */
+function setTransientTransform(el, value) {
+  el._transientTransform = true;
+  el.style.transform = value;
+}
+
+/** Releases transient transform ownership and restores `el`'s active animation or static style transform. */
+function restoreTransform(el) {
+  el._transientTransform = false;
+  const base = el._animation?.transform || el._transform || "";
+  if (el.style.transform !== base) el.style.transform = base;
+}
+
 /** Puts `el` in class `name` in place of its previous one of `slot`. */
 function swapClass(el, slot, name) {
   const old = el[slot];
@@ -898,6 +940,9 @@ function runPoint(run, offset) {
 
 /** The character standing for an attachment in a text's content. */
 const ATTACHMENT = String.fromCharCode(0xfffc);
+/** The vertical gap (points) between two texts from which a copy puts a
+ * blank line between them, as `nsh_core::selection::BLOCK_BREAK`. */
+const BLOCK_BREAK = 8;
 
 /**
  * The copy texts (`copyText`) of a text's attachments that a copy puts
@@ -920,6 +965,78 @@ function runOffset(run, container, offset) {
   range.setStart(run, 0);
   range.setEnd(container, offset);
   return range.toString().length;
+}
+
+/** The start (or, with `end`, the end) of `run`'s characters, as a
+ * selection boundary in its first or last text node; null when it has
+ * none. */
+function runEdge(run, end) {
+  const walker = document.createTreeWalker(run, NodeFilter.SHOW_TEXT);
+  let first = null;
+  let last = null;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    first ??= node;
+    last = node;
+  }
+  if (!first) return null;
+  return end ? [last, last.data.length] : [first, 0];
+}
+
+/**
+ * Where a selection at the viewport point (`x`, `y`) goes in `text`, a
+ * text's element of absolutely placed runs, as a page's text would take
+ * it: on the line nearest `y` (the one whose runs reach it, else the
+ * nearest below or above), at its start left of it, at its end right of
+ * it (in a right-to-left line the other way), else at the character
+ * there. Null when the text has no characters. A browser hit-tests a
+ * point beside the runs (past a line's end, between lines) to the text's
+ * element itself, before every run.
+ */
+function textCaretAt(text, x, y) {
+  const runs = [...text.querySelectorAll(":scope > .nsh-run")].filter((run) => run.textContent);
+  if (!runs.length) return null;
+  const boxes = runs.map((run) => [run, run.getBoundingClientRect()]);
+  const away = (box) => (y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0);
+  // The line: the nearest run's (the first, the upper one, of two as
+  // near), its runs left to right.
+  const [, near] = boxes.reduce((best, b) => (away(b[1]) < away(best[1]) ? b : best));
+  const line = boxes
+    .filter(([, box]) => box.top < near.bottom && near.top < box.bottom)
+    .sort((a, b) => a[1].left - b[1].left);
+  const [first, firstBox] = line[0];
+  const [last, lastBox] = line[line.length - 1];
+  const rtl = getComputedStyle(first).direction === "rtl";
+  if (x <= firstBox.left) return rtl ? runEdge(first, true) : runEdge(first, false);
+  if (x >= lastBox.right) return rtl ? runEdge(last, false) : runEdge(last, true);
+  // Over the line, above or below its runs: the character at `x` on it.
+  const [run, box] = line.find(([, b]) => x <= b.right) ?? line[line.length - 1];
+  const middle = (box.top + box.bottom) / 2;
+  const caret = document.caretPositionFromPoint?.(x, middle);
+  if (caret && run.contains(caret.offsetNode)) return [caret.offsetNode, caret.offset];
+  const range = document.caretRangeFromPoint?.(x, middle);
+  if (range && run.contains(range.startContainer)) return [range.startContainer, range.startOffset];
+  return runEdge(run, x - box.left > box.right - x);
+}
+
+/** The runs of the paragraph `run` is in: from the run after the last hard
+ * break before it to the run its own paragraph's hard break follows (a
+ * soft break, where a long line wrapped, is `" "`; a hard one `"\n"`). */
+function paragraphRuns(run) {
+  const isRun = (el) => el?.classList?.contains("nsh-run");
+  const sibling = (el, back) => {
+    let next = back ? el.previousElementSibling : el.nextElementSibling;
+    while (next && !isRun(next)) next = back ? next.previousElementSibling : next.nextElementSibling;
+    return next;
+  };
+  let first = run;
+  for (let before = sibling(first, true); before && before._after !== "\n"; before = sibling(before, true)) first = before;
+  let last = run;
+  while (last._after !== "\n") {
+    const after = sibling(last, false);
+    if (!after) break;
+    last = after;
+  }
+  return [first, last];
 }
 
 /** How many players the page made, kept on the document: every copy of the
@@ -1367,11 +1484,11 @@ class Player {
         measure_numeric_text: (fp, fl, np, nl, tp, tl) =>
           measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl)),
         text_cluster_boxes: (fp, fl, np, nl, spacing, tp, tl, rp, op, count) => {
-          const input = new Uint32Array(this.wasm.memory.buffer, rp, count * 2);
+          const input = new Uint32Array(this.wasm.memory.buffer, rp >>> 0, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
           const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges);
           // DOM layout cannot grow wasm memory, so this view stays valid.
-          const output = new Float32Array(this.wasm.memory.buffer, op, count * 2);
+          const output = new Float32Array(this.wasm.memory.buffer, op >>> 0, count * 2);
           boxes.forEach(([left, right], i) => { output[2*i] = left; output[2*i+1] = right; });
         },
         font_ascent: (fp, fl) => this.metrics(this.str(fp, fl))[0],
@@ -1711,8 +1828,9 @@ class Player {
     const answer = JSON.parse(this.str(this.wasm.nsh_test_answer_ptr(), len));
     if (step.query?.query === "animating" && "done" in answer) {
       // The native graph's, or the page's own (a screen sliding in, a
-      // dialog fading): a finite animation still running.
-      return { outcome: "done", value: answer.done === true || this.pageAnimating() };
+      // dialog fading, a scroll animated here): a finite animation still
+      // running.
+      return { outcome: "done", value: answer.done === true || this.pageMoving() };
     }
     if ("done" in answer) return { outcome: "done", value: answer.done ?? null };
     if ("failed" in answer) return { outcome: "failed", message: answer.failed };
@@ -1721,6 +1839,26 @@ class Player {
     } catch (e) {
       return { outcome: "failed", message: String(e?.message ?? e) };
     }
+  }
+
+  /** Whether the page moves something of the app's itself now, with an
+   * end: an animated scroll (`_smooth`), a glide's frames (`_glide`), a
+   * pan's momentum (`_panGlide`), the browser's momentum or a snap
+   * (`_momentum`, while its scroll events come), a zoom or a pull
+   * (`_zoomAnimation`, `_pullAnimation`), a field's smooth scroll, a
+   * dialog's frames before it comes in (`_entering`), a shader transition,
+   * or a finite CSS or Web Animations animation (`pageAnimating`). Never
+   * what a person holds (a wheel, a key, a drag) nor the app's own frame
+   * loops. */
+  pageMoving() {
+    const now = performance.now();
+    for (const el of this.views.values()) {
+      if (el._smooth || el._glide?.frame || el._panGlide || el._zoomAnimation || el._pullAnimation || el._entering) return true;
+      if (el._momentum && now - el._scrolledAt < MOMENTUM_QUIET_MS && now - el._momentumAt < MOMENTUM_MOST_MS) return true;
+      if (el._field && now < (el._field._smoothUntil ?? 0)) return true;
+    }
+    for (const el of this.shaderViews) if (el._shader?.running && el.isConnected) return true;
+    return this.root ? this.pageAnimating() : false;
   }
 
   /** Whether a finite CSS or Web Animations animation of the app runs. */
@@ -1789,11 +1927,11 @@ class Player {
   // Memory --------------------------------------------------------------
 
   str(ptr, len) {
-    return decoder.decode(new Uint8Array(this.wasm.memory.buffer, ptr, len));
+    return decoder.decode(new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, len >>> 0));
   }
 
   bytes(ptr, len) {
-    return new Uint8Array(this.wasm.memory.buffer, ptr, len);
+    return new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, len >>> 0);
   }
 
   /**
@@ -1861,13 +1999,46 @@ class Player {
     const passed = strings.map((s) => {
       const data = typeof s === "string" ? encoder.encode(s) : s;
       const ptr = this.wasm.nsh_alloc(data.length);
-      new Uint8Array(this.wasm.memory.buffer, ptr, data.length).set(data);
+      new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, data.length).set(data);
       return [ptr, data.length];
     });
     try {
       return f(...passed.flat());
     } finally {
       for (const [ptr, len] of passed) this.wasm.nsh_dealloc(ptr, len);
+    }
+  }
+
+  /** Copies `bytes` into memory of its own that the call it is passed to
+   * takes over (the engine frees it): its pointer. A file's bytes cross
+   * this way, as the one copy in WebAssembly. */
+  give(bytes) {
+    const ptr = this.wasm.nsh_alloc(bytes.length);
+    new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, bytes.length).set(bytes);
+    return ptr;
+  }
+
+  /** Calls `f(table, count)` with each of `files` (byte arrays) given to
+   * the engine in memory of its own (`give`), never joined into one:
+   * `table` lists their pointers and lengths as little-endian u32 pairs
+   * and is freed afterwards. Each entry of `files` is let go once it is
+   * copied, so the page holds no more than the files still to copy. */
+  withFiles(files, f) {
+    const size = files.length * 8;
+    const table = this.wasm.nsh_alloc(size);
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const bytes = files[i];
+        files[i] = null;
+        const ptr = this.give(bytes);
+        // After `give`: growing the memory detaches the views made before.
+        const view = new DataView(this.wasm.memory.buffer, table >>> 0, size);
+        view.setUint32(i * 8, ptr >>> 0, true);
+        view.setUint32(i * 8 + 4, bytes.length, true);
+      }
+      return f(table, files.length);
+    } finally {
+      this.wasm.nsh_dealloc(table, size);
     }
   }
 
@@ -3038,12 +3209,17 @@ class Player {
     defineClass(own ? this.classPrefix + name : name, text, own);
   }
 
-  /** Visual style: its class replaces the previous one; the frame and
-   * animated properties are inline. */
-  op_s([, id, css, border, tint, ...corners]) {
+  /** Visual style: its class replaces the previous one; the frame,
+   * style transform, and animated properties are inline. */
+  op_s([, id, css, border, tint, transform, ...corners]) {
     const el = this.view(id);
     if (!el) return;
     swapClass(el, "_class", this.styleClass(css));
+    const nextTransform = transform || "";
+    if (nextTransform !== (el._transform || "")) {
+      el._transform = nextTransform;
+      if (!el._animation.transform && !el._transientTransform) el.style.transform = nextTransform;
+    }
     if (CORNER_SHAPE) {
       // Marks the views a clipping `corner-shape` ancestor must not hide (`.nsh-curve-clip`).
       const backdrop = CLASSES.rules.get(el._class)?.style.backdropFilter;
@@ -3149,6 +3325,14 @@ class Player {
     // The animator sends every bound value with each batch. Compared with
     // what the view shows, not what was last sent: navigation and modals'
     // motions write a view's transform and opacity too.
+    if (prop === "transform" && value === "") {
+      el._animation[prop] = "";
+      if (!el._transientTransform) {
+        const base = el._transform || "";
+        if (el.style.transform !== base) el.style.transform = base;
+      }
+      return;
+    }
     const shown = prop === "border-color" || prop === "color" ? el._animation[prop] : el.style.getPropertyValue(prop);
     if (shown === value) return;
     el._animation[prop] = value;
@@ -3165,7 +3349,7 @@ class Player {
     el.style.setProperty(prop, value);
   }
 
-  op_t([, id, cx, cy, , , runs, styles, selectable, selection, color, backgrounds, links, copies]) {
+  op_t([, id, cx, cy, , , runs, styles, selectable, selection, color, backgrounds, links, copies, label]) {
     const el = this.view(id);
     if (!el) return;
     // What its attachments copy as (`copyText`): `[offset, text, run,
@@ -3178,7 +3362,9 @@ class Player {
     el.classList.toggle("nsh-noselect", selectable === false);
     // Its `--nsh-selection`.
     swapClass(el, "_selection", this.styleClass(selection));
-    el._textLabel = runs.map((r) => r[2] + (r[6] ?? "")).join("").trimEnd();
+    // Named by all of it (`label`, sent when a line limit cut it), not by
+    // the lines left and their `…`.
+    el._textLabel = label ?? runs.map((r) => r[2] + (r[6] ?? "")).join("").trimEnd();
     if (el._props?.label == null) {
       if (el._field) this.fieldAria(el, el._field);
       else el.setAttribute("aria-label", el._textLabel);
@@ -3333,7 +3519,14 @@ class Player {
       if (e.pointerType !== "mouse") return;
       const link = e.type === "pointerleave" ? null : (e.target?._link ?? null);
       const old = el._linkHover;
-      if ((old?.node ?? null) === (link?.node ?? null)) return;
+      if ((old?.node ?? null) === (link?.node ?? null)) {
+        // Moving on the same link: a hint waiting on it follows the
+        // pointer, to show below where it rests.
+        if (e.type === "pointermove" && link?.events.has("onMouseEnter")) {
+          this.event(link.node, "onMouseMove", this.mouseEvent(el, e, true));
+        }
+        return;
+      }
       el._linkHover = link;
       if (old?.events.has("onMouseLeave")) this.event(old.node, "onMouseLeave", this.mouseEvent(el, e, true));
       if (link?.events.has("onMouseEnter")) this.event(link.node, "onMouseEnter", this.mouseEvent(el, e, true));
@@ -3444,8 +3637,12 @@ class Player {
     else this.mouseTracked.delete(id);
     if (el._events.has("onWheel")) this.wheelTracked.add(id);
     else this.wheelTracked.delete(id);
-    const pressable = PRESS_EVENTS.some((e) => el._events.has(e));
-    el._pressable = pressable;
+    // Taking presses (`onPress`) makes a Tab stop that Return and Space
+    // press (`ViewProps::focus_stop`); a view that hears only its press
+    // going down or up, or a long press, is none, as on the other
+    // platforms. A long press still makes a button (`updateAria`).
+    el._pressable = el._events.has("onPress");
+    el._button = el._pressable || el._events.has("onLongPress");
     this.updateFocusable(el);
     this.updateTouchAction(el);
     if (el._kind === "scroll" && el._events.has("onRefresh")) this.installPull(el);
@@ -3543,6 +3740,10 @@ class Player {
     if (props.href != null) el.setAttribute("href", this.siteBase ? this.linkHref(props.href) : props.href);
     else el.removeAttribute("href");
     el._props = props;
+    // A shown overlay's place in the Tab order (`overlayTab`).
+    el._tabAfter = props.tabAfter ?? null;
+    if (el._tabAfter == null) this.tabAfters?.delete(el);
+    else (this.tabAfters ??= new Set()).add(el);
     // A list in its parent's viewport: its cells are read in screen order.
     if (el._screenOrder !== props.screenOrder) {
       el._screenOrder = props.screenOrder;
@@ -3611,7 +3812,7 @@ class Player {
     const set = (name, value) => setAriaAttribute(el, name, value);
     // An input that takes presses is still a text box, read on its field:
     // its view is no button around it.
-    const button = el._pressable && el._kind !== "input";
+    const button = el._button && el._kind !== "input";
     const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : button ? "button" : null);
     // A combo box or text box that is an input is its field, which keeps
     // the focus (`fieldAria`); the view around it is no second element.
@@ -3771,7 +3972,8 @@ class Player {
   updateTouchAction(el) {
     const pan = el._gestures?.pan || el._events.has("onPanStart") || el._events.has("onPanEnd");
     const pinch = el._gestures?.pinch || el._gestures?.rotation;
-    el.classList.toggle("nsh-press", !!(el._pressable || pan || pinch || el._events.has("onTouch")));
+    const presses = PRESS_EVENTS.some((e) => el._events.has(e));
+    el.classList.toggle("nsh-press", !!(presses || pan || pinch || el._events.has("onTouch")));
     const gate = el._props?.panActivation;
     const way = gate ? this.panWay(gate) : undefined;
     const horizontal = gate && (way ? way === "left" || way === "right" : gate[0] != null && gate[1] == null);
@@ -4106,7 +4308,7 @@ class Player {
     el._shader.reads = layer.pictures.reduce((bits, [, input]) => bits | (1 << input), 0);
     const role = layer.role;
     const host = role >= 3 ? this.root : el;
-    const draws = this.shaderDraws(layer);
+    const draws = this.shaderDraws(layer, el);
     if (role === 3 && draws) this.screenShader = el;
     else if (this.screenShader === el) this.screenShader = null;
     if (!el._shaderCanvas) {
@@ -4669,7 +4871,7 @@ class Player {
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
       s.dirty = false;
       // One that cannot draw paints no pictures and takes no frames.
-      if (s.failed || !this.shaderDraws(s.layer)) continue;
+      if (s.failed || !this.shaderDraws(s.layer, el)) continue;
       if (s.stale) this.paintInputs(el);
       if (!this.renderShader(el, now)) {
         this.shaderFailed(el);
@@ -4815,9 +5017,21 @@ class Player {
    * lost, and the driver takes its program. Effects and transitions hide
    * their children under their canvas only then.
    */
-  shaderDraws(layer) {
+  shaderDraws(layer, el) {
     const gl = this.shaderGl();
-    return Boolean(gl && !gl.isContextLost() && this.shaderProgram(gl, layer));
+    if (!gl || gl.isContextLost()) return false;
+    const program = this.shaderProgram(gl, layer);
+    const revision = layer.sourceRevision;
+    if (program === false && revision && el && el._refusedRevision !== revision) {
+      el._refusedRevision = revision;
+      // The core handles attachment and listeners; only a replaced view or source is stale.
+      queueMicrotask(() => {
+        if (this.view(el._id) === el && el._shader?.layer.sourceRevision === revision) {
+          this.call((w) => w.nsh_shader_pipeline_refused(el._id, BigInt(revision)));
+        }
+      });
+    }
+    return Boolean(program);
   }
 
   /**
@@ -4866,33 +5080,36 @@ class Player {
     }
   }
 
+  /** The cached program, false for a driver refusal, or null when no program could be obtained. */
   shaderProgram(gl, layer) {
     const cached = this._shaderPrograms.get(layer.key);
     if (cached !== undefined) return cached;
     const compile = (type, source) => {
       const shader = gl.createShader(type);
+      if (!shader) return null;
       gl.shaderSource(shader, source);
       gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      const compiled = gl.getShaderParameter(shader, gl.COMPILE_STATUS);
+      if (!compiled) {
         console.warn("[nsh] shader:", gl.getShaderInfoLog(shader));
-        return null;
+        return compiled;
       }
       return shader;
     };
-    let program = null;
     const vs = compile(gl.VERTEX_SHADER, layer.vs);
     const fs = vs && compile(gl.FRAGMENT_SHADER, layer.fs);
-    if (fs) {
-      program = gl.createProgram();
+    let program = fs && gl.createProgram();
+    if (program) {
       gl.attachShader(program, vs);
       gl.attachShader(program, fs);
       gl.linkProgram(program);
-      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      const linked = gl.getProgramParameter(program, gl.LINK_STATUS);
+      if (!linked) {
         console.warn("[nsh] shader:", gl.getProgramInfoLog(program));
-        program = null;
+        program = linked;
       }
     }
-    let entry = null;
+    let entry = program;
     if (program) {
       const block = (name, binding) => {
         if (!name) return null;
@@ -4904,6 +5121,8 @@ class Player {
       const samplers = (layer.pictures ?? []).map(([name, input]) => [gl.getUniformLocation(program, name), input]);
       entry = { program, builtins: block(layer.nsh, 0), uniforms: block(layer.u, 1), samplers, vao: gl.createVertexArray() };
     }
+    // GL can return false for a status query as the context is lost.
+    if (entry === false && gl.isContextLost()) return null;
     this._shaderPrograms.set(layer.key, entry);
     return entry;
   }
@@ -5456,12 +5675,14 @@ class Player {
   }
 
   scrolled(el) {
+    el._scrolledAt = performance.now();
     if (el._commandEnd) this.waitCommandEnd(el);
     if (this.desktopUI) this.showBar(el);
     // Still moving after the finger left (touch scrolling is the
     // browser's): a glide.
     if (el._released && !el._momentum && performance.now() - el._released < 150) {
       el._momentum = true;
+      el._momentumAt = el._scrolledAt;
       this.scrollEvent(el, "onMomentumStart");
     }
     // Pulled to refresh, the offset is negative, as on the native backends.
@@ -5519,9 +5740,10 @@ class Player {
     return el._kind === "scroll" && !!b && b.maxZoom > b.minZoom;
   }
 
-  /** Where the zoomed content starts in the scrolled area: centered while smaller than the viewport (`centerContent`). */
+  /** Where the zoomed content starts in the scrolled area: centered while smaller than the viewport in a zoomable
+   * view with `centerContent` (`ScrollState::centered`); a layer that only pulls (to refresh) centers nothing. */
   layerOffset(el) {
-    if (!el._behavior?.centerContent || !el._frame || !el._content) return [0, 0];
+    if (!this.zooms(el) || !el._behavior.centerContent || !el._frame || !el._content) return [0, 0];
     const z = el._zoom ?? 1;
     return [Math.max(0, (el._frame[2] - el._content[0] * z) / 2), Math.max(0, (el._frame[3] - el._content[1] * z) / 2)];
   }
@@ -5575,11 +5797,14 @@ class Player {
 
   /** Animates the zoom to `scale` with content point (cx, cy) moving to (fx, fy). */
   animateZoom(el, scale, cx, cy, fx, fy, done) {
-    cancelAnimationFrame(el._zoomAnimation);
+    this.stopZoom(el);
     const z0 = el._zoom;
     const [x0, y0] = this.contentPoint(el, fx, fy);
     const t0 = performance.now();
     const step = (now) => {
+      // Running while a frame is asked for: not after the last, nor after
+      // one that throws.
+      el._zoomAnimation = 0;
       const t = Math.min(1, (now - t0) / 250);
       const k = 1 - Math.pow(1 - t, 3);
       this.zoomContent(el, z0 + (scale - z0) * k, x0 + (cx - x0) * k, y0 + (cy - y0) * k, fx, fy);
@@ -5587,6 +5812,12 @@ class Player {
       else done?.();
     };
     el._zoomAnimation = requestAnimationFrame(step);
+  }
+
+  /** Stops `el`'s zoom animation (`animateZoom`) where it is. */
+  stopZoom(el) {
+    cancelAnimationFrame(el._zoomAnimation);
+    el._zoomAnimation = 0;
   }
 
   /** A zoom ended: back within the limits, and canvases drawn again at the new resolution. */
@@ -5632,7 +5863,7 @@ class Player {
     const dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
     const factor = Math.abs(dy) >= 50 ? Math.pow(1.25, -Math.sign(dy)) : Math.exp(-dy * 0.01);
     const [cx, cy] = this.contentPoint(el, fx, fy);
-    cancelAnimationFrame(el._zoomAnimation);
+    this.stopZoom(el);
     this.zoomContent(el, this.limitZoom(el, el._zoom * factor, false), cx, cy, fx, fy);
     clearTimeout(el._wheelZoomTimer);
     el._wheelZoomTimer = setTimeout(() => this.zoomEnded(el, fx, fy), 200);
@@ -5777,7 +6008,7 @@ class Player {
         start.pulling = true;
         el._pulling = true;
         if (!el._refreshing) el._refreshDismissing = false;
-        cancelAnimationFrame(el._pullAnimation);
+        this.stopPull(el);
       }
       this.dragPull(el, v);
     }, { passive: false });
@@ -5827,16 +6058,25 @@ class Player {
   }
 
   animatePull(el, target) {
-    cancelAnimationFrame(el._pullAnimation);
+    this.stopPull(el);
     const from = el._pull ?? 0;
     if (from === target) return;
     const t0 = performance.now();
     const step = (now) => {
+      // Running while a frame is asked for: not after the last, nor after
+      // one that throws.
+      el._pullAnimation = 0;
       const t = Math.min(1, (now - t0) / 250);
       this.setPull(el, from + (target - from) * (1 - Math.pow(1 - t, 3)));
       if (t < 1) el._pullAnimation = requestAnimationFrame(step);
     };
     el._pullAnimation = requestAnimationFrame(step);
+  }
+
+  /** Stops `el`'s pull animation (`animatePull`) where it is. */
+  stopPull(el) {
+    cancelAnimationFrame(el._pullAnimation);
+    el._pullAnimation = 0;
   }
 
   /** The spinner above the content: its spokes appear as it is pulled, turn while refreshing, and keep turning while fading out on dismiss. */
@@ -6253,8 +6493,13 @@ class Player {
       // A key a shortcut takes (`keyDown`, after this) is the shortcut's
       // alone, as on the native platforms, where the field never sees it: a
       // RichEditor would delete twice on Backspace, and a Return an
-      // autocomplete list binds would submit the field as well.
-      const taken = consumedShortcut(this.shortcut(e, true));
+      // autocomplete list binds would submit the field as well. The match
+      // is made once, here, before the field acts on the key: `keyDown`
+      // reuses it, so that a table the field's own events change (a submit
+      // that rebinds Return) does not match the same key again.
+      const found = this.shortcut(e, true);
+      this.fieldKey = { event: e, found };
+      const taken = consumedShortcut(found);
       if (el._events.has("onKeyPress") && !taken) {
         const key = e.key === "Backspace" || e.key === "Enter" || e.key === "Escape" || e.key?.length === 1 ? e.key : null;
         if (key) this.event(el._id, "onKeyPress", { key });
@@ -6288,14 +6533,14 @@ class Player {
       field._selectOnUp = false;
       if (field.selectionStart !== field.selectionEnd) return;
       e.preventDefault();
-      field.setSelectionRange(0, field.value.length);
+      setFieldSelection(field, 0, field.value.length);
       this.selectionChanged(el, field);
     });
     field.addEventListener("focus", () => {
       this.setState(el, FOCUSED, true);
       this.event(el._id, "onFocus");
       if (el._config?.selectTextOnFocus && !field._shiftPress) {
-        field.setSelectionRange(0, field.value.length);
+        setFieldSelection(field, 0, field.value.length);
         field._selectOnUp = true;
         this.selectionChanged(el, field);
       }
@@ -6423,10 +6668,10 @@ class Player {
     this.event(el._id, "onSelectionChange", { start: sel[0], end: sel[1] });
   }
 
-  /** A paste into a field: what the clipboard holds (`onPaste`, the files'
-   * bytes handed to WebAssembly as they are), and the field's own paste
-   * of the text unless `pasteBehavior` is `"report"`. The browser gives the
-   * clipboard only to this event, the user's paste. */
+  /** A paste into a field: what the clipboard holds (`onPaste`, each file's
+   * bytes handed to WebAssembly as they are, `withFiles`), and the field's
+   * own paste of the text unless `pasteBehavior` is `"report"`. The browser
+   * gives the clipboard only to this event, the user's paste. */
   pasted(el, e) {
     if (el._config?.pasteInserts === false) e.preventDefault();
     if (!el._events.has("onPaste")) return;
@@ -6441,13 +6686,6 @@ class Player {
     // `file:` URLs, when the browser lists them.
     const uris = (data?.getData("text/uri-list") ?? "").split(/\r?\n/).filter((u) => u.startsWith("file:"));
     Promise.all(read.map((f) => f.arrayBuffer())).then((buffers) => {
-      const size = buffers.reduce((n, b) => n + b.byteLength, 0);
-      const bytes = new Uint8Array(size);
-      let at = 0;
-      for (const b of buffers) {
-        bytes.set(new Uint8Array(b), at);
-        at += b.byteLength;
-      }
       const json = JSON.stringify({
         text,
         html,
@@ -6460,7 +6698,9 @@ class Player {
         }),
         uris,
       });
-      this.call(() => this.withStrings([json, bytes], (jp, jl, bp, bl) => this.wasm.nsh_paste(el._id, jp, jl, bp, bl)));
+      const bytes = buffers.map((b) => new Uint8Array(b));
+      buffers.length = 0;
+      this.call(() => this.withStrings([json], (jp, jl) => this.withFiles(bytes, (fp, fl) => this.wasm.nsh_paste(el._id, jp, jl, fp, fl))));
     });
   }
 
@@ -6596,7 +6836,7 @@ class Player {
     if (below) {
       clearTimeout(stack._hideTimer);
       below.classList.remove("nsh-hidden");
-      below.style.transform = "";
+      restoreTransform(below);
     }
     stack._top = below ?? null;
     screen._popping = true;
@@ -6654,7 +6894,7 @@ class Player {
       a = top.animate(motion.fade ? [{ opacity: 0 }, { opacity: 1 }] : shift(100, 0), options);
       if (!motion.fade && old) {
         old.animate(shift(0, parallax), options);
-        old.style.transform = `translateX(${parallax}%)`;
+        setTransientTransform(old, `translateX(${parallax}%)`);
       }
     } else {
       a = old.animate(motion.fade ? [{ opacity: 1 }, { opacity: 0 }] : shift(0, 100), { ...options, fill: "forwards" });
@@ -7271,7 +7511,7 @@ class Player {
         if (focus && focus !== document.body && this.root.contains(focus) && !added.contains(focus)) added._restoreFocus = focus;
       }
       // A slide leaves the one under it shifted (`moveScreens`).
-      if (top) screen.style.transform = "";
+      if (top) restoreTransform(screen);
       this.placeHeader(screen);
     });
     if (added && stack._frame) this.reportRoot(added, stack._frame[2], stack._frame[3], this.screenInsets(added));
@@ -7293,7 +7533,7 @@ class Player {
     // Its config comes after its insert in the batch that presents it: it
     // starts out of sight the way it now comes in.
     if (el._entering) {
-      el.style.transform = "";
+      restoreTransform(el);
       el.style.opacity = "";
       this.hideModal(el, this.modalMotion(el));
     }
@@ -7336,7 +7576,7 @@ class Player {
   hideModal(el, motion) {
     const frame = el._frame ?? [0, 0, ...this.size];
     const below = (this.viewportDialogs ? frame[3] : this.size[1]) - frame[1];
-    if (motion === "slide") el.style.transform = `translateY(${below}px)`;
+    if (motion === "slide") setTransientTransform(el, `translateY(${below}px)`);
     if (motion === "fade") el.style.opacity = "0";
   }
 
@@ -7381,7 +7621,7 @@ class Player {
       el._entering = false;
       if (el._navShader && !this.viewportDialogs) {
         // Through its `transitionShader` over the root: it shows at once under it.
-        el.style.transform = "";
+        restoreTransform(el);
         el.style.opacity = "";
         if (this.shaderNav(this.root, el, el._navShader, false, () => this.event(el._id, "onShow"))) {
           requestAnimationFrame(() => { el.style.transition = ""; });
@@ -7389,7 +7629,7 @@ class Player {
         }
       }
       el.style.transition = "";
-      el.style.transform = "";
+      restoreTransform(el);
       el.style.opacity = "";
       el._showTimer = setTimeout(() => {
         el._showTimer = 0;
@@ -7440,8 +7680,12 @@ class Player {
     }
     this.scopeFocus();
     this.syncHistorySoon();
+    // Back to what had the focus when it came in, unless a modal or dialog
+    // left over it keeps that out of reach: closing a modal opened from
+    // another, the focus returns into the one under it.
     const restore = el._restoreFocus;
-    if (restore?.isConnected && !this.topModal()) restore.focus({ preventScroll: true });
+    const top = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
+    if (restore?.isConnected && (!top || top.contains(restore))) restore.focus({ preventScroll: true });
     if (shader) return;
     setTimeout(() => {
       if (el._leaving) {
@@ -7838,7 +8082,14 @@ class Player {
     if (url !== el._src) {
       el._src = url;
       if (url) video.src = url;
-      else video.removeAttribute("src");
+      else {
+        // Removing `src` leaves the old video playing: `load()` without one
+        // unloads it, and fires no `pause` to stop the progress events.
+        clearInterval(el._progressTimer);
+        el._progressTimer = 0;
+        video.removeAttribute("src");
+        video.load();
+      }
     }
     el._progressInterval = progressInterval > 0 ? progressInterval : 250;
     video.muted = muted;
@@ -7870,7 +8121,9 @@ class Player {
   /** `<Video>`'s events from the media element's. */
   wireVideo(el, video) {
     const emit = (name, payload) => el._events.has(name) && this.event(el._id, name, payload);
-    const progress = () => emit("onProgress", { currentTime: video.currentTime, duration: video.duration || 0 });
+    // JSON has no Infinity: a live stream's duration is one.
+    const duration = () => (Number.isFinite(video.duration) ? video.duration : 0);
+    const progress = () => emit("onProgress", { currentTime: video.currentTime, duration: duration() });
     const stopProgress = () => {
       clearInterval(el._progressTimer);
       el._progressTimer = 0;
@@ -7885,7 +8138,7 @@ class Player {
       if (video.getAttribute("src")) emit("onLoadStart");
     });
     video.addEventListener("loadedmetadata", () =>
-      emit("onLoad", { duration: video.duration || 0, width: video.videoWidth, height: video.videoHeight }));
+      emit("onLoad", { duration: duration(), width: video.videoWidth, height: video.videoHeight }));
     video.addEventListener("loadeddata", () => video.removeAttribute("poster"));
     video.addEventListener("playing", () => {
       buffer(false);
@@ -7952,7 +8205,7 @@ class Player {
         break;
       }
       case "setSelection":
-        if (!this.staleValues?.has(id)) el?._field?.setSelectionRange(args[0], args[1]);
+        if (!this.staleValues?.has(id) && el?._field) setFieldSelection(el._field, args[0], args[1]);
         break;
       case "insertText": {
         // As the user's typing: the browser's undo history keeps it and
@@ -7975,7 +8228,15 @@ class Player {
         if (!el) break;
         // A textarea's text (a built-in bar's drags).
         if (el._field) {
-          el._field.scrollTo({ top: args[1], behavior: args[2] ? "smooth" : "instant" });
+          const field = el._field;
+          field.scrollTo({ top: args[1], behavior: args[2] ? "smooth" : "instant" });
+          // Moving until its `scrollend`, or its time without one (a
+          // browser without the event): a later scroll takes the time on.
+          field._smoothUntil = args[2] ? performance.now() + SCROLL_MS + 200 : 0;
+          if (args[2] && !field._smoothEnds) {
+            field._smoothEnds = true;
+            field.addEventListener("scrollend", () => { field._smoothUntil = 0; });
+          }
           break;
         }
         this.scrollCommand(el, args[0], args[1], args[2]);
@@ -8519,6 +8780,8 @@ class Player {
     const el = player.el;
     if (!el) return;
     el.volume = Math.min(1, Math.max(0, player.settings.volume));
+    // Loading a source resets the rate to the default one.
+    el.defaultPlaybackRate = player.settings.rate;
     el.playbackRate = player.settings.rate;
     el.loop = Boolean(player.settings.loop);
   }
@@ -8546,6 +8809,8 @@ class Player {
     }, (err) => {
       // A `pause()` or a new load interrupts a pending `play()`: not a failure.
       if (err?.name === "AbortError") return;
+      // A failed load sets the element's `error`: its `error` event reports it.
+      if (el.error) return;
       this.playerFail(
         player,
         err?.name === "NotAllowedError" ? "not-allowed" : err?.name === "NotSupportedError" ? "not-supported" : "failed",
@@ -8754,8 +9019,8 @@ class Player {
       if (app !== this.app) return;
       this.call((w) => {
         for (const p of picked) {
-          this.withStrings([p.name, p.type, p.bytes], (np, nl, tp, tl, bp, bl) =>
-            w.nsh_picked_file(np, nl, tp, tl, bp, bl, p.width, p.height, p.lastModified));
+          this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
+            w.nsh_picked_file(np, nl, tp, tl, ...this.giveFile(p), p.width, p.height, p.lastModified));
         }
         return w.nsh_picked(request);
       });
@@ -8810,8 +9075,8 @@ class Player {
               w.nsh_picked_too_large(np, nl, tp, tl, p.size, p.lastModified));
             continue;
           }
-          this.withStrings([p.name, p.type, p.bytes], (np, nl, tp, tl, bp, bl) =>
-            w.nsh_picked_file(np, nl, tp, tl, bp, bl, 0, 0, p.lastModified));
+          this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
+            w.nsh_picked_file(np, nl, tp, tl, ...this.giveFile(p), 0, 0, p.lastModified));
         }
         return w.nsh_picked(request);
       });
@@ -8820,6 +9085,14 @@ class Player {
     input.addEventListener("cancel", () => answer([]));
     this.root.append(input);
     input.click();
+  }
+
+  /** Gives picked file `p`'s bytes to the engine (`give`) and lets them go
+   * here: `[pointer, length]` for `nsh_picked_file`. */
+  giveFile(p) {
+    const bytes = p.bytes;
+    p.bytes = null;
+    return [this.give(bytes), bytes.length];
   }
 
   async preparePicked(file, maxDimension, quality) {
@@ -9398,7 +9671,7 @@ class Player {
         enable();
         field.addEventListener("input", enable);
         field.addEventListener("keydown", (e) => {
-          if (e.key !== "Enter" || e.isComposing) return;
+          if (e.key !== "Enter" || composes(e)) return;
           e.preventDefault();
           const b = all[preferred];
           if (b && !b.disabled) close(preferred);
@@ -9663,14 +9936,25 @@ class Player {
         p.scrolls = null;
         this.pointerUp({ pointerId, buttons: 0 }, true);
       }
+      if (this._selectionDrag != null) {
+        this._selectionDrag = null;
+        this.areaSelectionChanged();
+      }
     });
     // A drag never drags images or text out of the app.
     root.addEventListener("dragstart", (e) => e.preventDefault());
     root.addEventListener("mousedown", (e) => this.mouseDown(e));
     root.addEventListener("contextmenu", (e) => this.contextMenu(e));
     root.addEventListener("copy", (e) => this.copyText(e));
+    // A mouse drag that selects text, for `mendTextSelection`.
+    root.addEventListener("pointerdown", (e) => this.textDragPointer(e), true);
+    window.addEventListener("pointermove", (e) => this.textDragPointer(e), true);
+    window.addEventListener("pointerup", (e) => this.textDragPointer(e), true);
     // A selectable view's `onSelectionChange`: what a copy would give.
-    document.addEventListener("selectionchange", () => this.areaSelectionChanged());
+    document.addEventListener("selectionchange", () => {
+      this.mendTextSelection();
+      this.areaSelectionChanged();
+    });
     root.addEventListener("wheel", (e) => this.wheel(e), { passive: false });
     // Safari's touchpad pinches (it sends no ctrl+wheel).
     root.addEventListener("gesturestart", (e) => this.pinchEvent(e, 0) || this.gestureZoom(e, 0));
@@ -9782,8 +10066,18 @@ class Player {
    * another is part of it. */
   areaOf(el) {
     let area = null;
-    for (let a = el?.closest?.(".nsh-area"); a; a = a.parentElement?.closest(".nsh-area")) area = a;
+    const start = el?.closest ? el : el?.parentElement;
+    for (let a = start?.closest?.(".nsh-area"); a; a = a.parentElement?.closest(".nsh-area")) area = a;
     return area;
+  }
+
+  /** Whether a primary press on `target` can start a browser text selection
+   * inside a selectable view (`.nsh-area`). */
+  areaSelects(target) {
+    const el = target?.closest ? target : target?.parentElement;
+    if (!el || !this.areaOf(el)) return false;
+    if (el.closest(".nsh-field, [contenteditable], iframe, video, img, .nsh-noselect")) return false;
+    return this.editable(el);
   }
 
   /** This player takes the keys: the focus is in it, or it was the last
@@ -9885,7 +10179,7 @@ class Player {
    * focus' own bindings (`Keymap::find_at`).
    */
   shortcut(e, editing, control = false) {
-    const code = e.isComposing ? -1 : keyCode(e);
+    const code = composes(e) ? -1 : keyCode(e);
     if (code < 0) return -1;
     const mods = (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
     return this.wasm.nsh_key(code, mods, (editing ? 1 : 0) | (control ? 2 : 0), e.repeat ? 1 : 0);
@@ -9911,6 +10205,9 @@ class Player {
   }
 
   keyDown(e) {
+    // The match a field's own handler made of this key (`wireInput`).
+    const fieldKey = this.fieldKey?.event === e ? this.fieldKey : null;
+    this.fieldKey = null;
     // A key ends a tap's mouse events (`awaitFieldFocus`).
     this.dropFieldPress();
     if (this.wasm) this.modifiersChanged(e);
@@ -9932,7 +10229,9 @@ class Player {
     const control = inRoot && !editing && (!!focus._pressable || !!link) && !this.dialogs?.length;
     // The app's shortcuts first, where the focus is (`nsh/keymap`), then
     // reported. On a control, Return and Space fire only the focus' own.
-    const found = this.shortcut(e, editing, control);
+    // A key a field heard first keeps the match made before the field
+    // acted on it, as the native targets match shortcuts before the field.
+    const found = fieldKey ? fieldKey.found : this.shortcut(e, editing, control);
     if (found <= -3) {
       const id = -3 - found;
       this.call((w) => w.nsh_key_command(id));
@@ -9949,7 +10248,7 @@ class Player {
       e.stopPropagation();
       return;
     }
-    if (e.defaultPrevented || e.isComposing) return;
+    if (e.defaultPrevented || composes(e)) return;
     // A key the focus hears as a raw transition goes to the core with the
     // browser's own logical key and DOM code, and its canonical
     // shortcut stroke for `captureKeys`; a mounted capture rule takes it
@@ -9976,7 +10275,7 @@ class Player {
       if (e.key === "Enter") this.keyPressEnd(true);
       return;
     }
-    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey && this.trapTab(e.shiftKey, focus)) {
+    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey && (this.overlayTab(e.shiftKey, focus) || this.trapTab(e.shiftKey, focus))) {
       e.preventDefault();
       return;
     }
@@ -10020,14 +10319,111 @@ class Player {
     if (this.dialogs?.length) return false;
     const modal = this.topModal();
     if (!modal) return false;
-    const stops = [...modal.querySelectorAll("[tabindex], input, textarea, select, button, [contenteditable]")]
+    const stops = [...modal.querySelectorAll(TAB_STOPS)]
       .filter((el) => el.tabIndex >= 0 && !el.disabled && !el.closest("[inert]") && el.getClientRects().length > 0);
     if (!stops.length) return false;
-    const at = stops.indexOf(focus?.closest?.("[tabindex], input, textarea, select, button, [contenteditable]") ?? focus);
+    const at = stops.indexOf(focus?.closest?.(TAB_STOPS) ?? focus);
     const inside = at >= 0 && modal.contains(focus);
     if (inside && (back ? at > 0 : at < stops.length - 1)) return false;
     stops[back ? stops.length - 1 : 0].focus();
     return true;
+  }
+
+  /** Tab (`back`: with Shift) while overlays shown are placed in the Tab
+   * order (`ViewProps::tab_after`, `tabAfter`): their views are at the end
+   * of the root (or of the newest modal), but their content comes right
+   * after the view the core names, as the other backends order it
+   * (`nsh_core::input::tab_order`): a popover's content follows its
+   * trigger. Where that order and the DOM's agree, the browser moves the
+   * focus itself; elsewhere this does. In a modal the focus wraps around,
+   * as `trapTab` has it; out of the page, the browser takes it from the
+   * last stop, with those overlays passed over. True when it moved the
+   * focus. */
+  overlayTab(back, focus) {
+    if (!this.tabAfters?.size || this.dialogs?.length) return false;
+    for (const el of this.tabAfters) if (!el.isConnected) this.tabAfters.delete(el);
+    const modal = this.topModal();
+    const scope = modal ?? this.root;
+    const overlays = [...this.tabAfters].filter((el) => scope.contains(el));
+    if (!overlays.length) return false;
+    const order = this.tabStops(scope, true);
+    if (!scope.contains(focus)) {
+      // From outside the modal: to the stop at its end the key goes to.
+      if (!modal || !order.length) return false;
+      order[back ? order.length - 1 : 0].focus();
+      return true;
+    }
+    const stop = focus?.closest?.(TAB_STOPS) ?? focus;
+    const at = order.indexOf(stop);
+    if (at < 0) return false;
+    const dom = this.tabStops(scope, false);
+    const near = dom[dom.indexOf(stop) + (back ? -1 : 1)];
+    let next = order[at + (back ? -1 : 1)];
+    if (!next && modal) next = order[back ? order.length - 1 : 0];
+    if (!next) {
+      // Out of the page: past the overlays the DOM puts after this stop
+      // (they came before it), until the browser has moved the focus.
+      if (!near) return false;
+      const passed = overlays.filter((el) => !el.inert && !el.contains(stop));
+      for (const el of passed) el.inert = true;
+      setTimeout(() => {
+        for (const el of passed) el.inert = false;
+        // A modal shown since makes what is under it inert again.
+        if (this.dialogs?.length || this.topModal()) this.scopeFocus();
+      });
+      return false;
+    }
+    if (next === near) return false;
+    next.focus();
+    return true;
+  }
+
+  /** The Tab stops under `scope`, in DOM order (a scroll view's content
+   * in its `reading-order`, as the browser reads it, `orderReading`), with
+   * overlays placed after the view their `tabAfter` names when `placed`,
+   * as `nsh_core::input::tab_order` walks: right after it, before its
+   * children; one whose view is not met stays where it is. */
+  tabStops(scope, placed) {
+    const out = [];
+    const waiting = new Map();
+    const visit = (el) => {
+      if (el.inert) return;
+      if (el.matches(TAB_STOPS) && el.tabIndex >= 0 && !el.disabled && el.getClientRects().length > 0) out.push(el);
+      let children = [...el.children];
+      if (el.style?.readingFlow === "source-order") {
+        children.sort((a, b) => (Number(a.style?.readingOrder) || 0) - (Number(b.style?.readingOrder) || 0));
+      }
+      const rest = [];
+      const overlays = [];
+      for (const child of children) {
+        const after = placed && child._tabAfter != null ? this.view(child._tabAfter) : null;
+        if (!after) {
+          rest.push(child);
+          continue;
+        }
+        overlays.push([after, child]);
+        const list = waiting.get(after);
+        if (list) list.push(child);
+        else waiting.set(after, [child]);
+      }
+      const own = waiting.get(el);
+      if (own) {
+        waiting.delete(el);
+        for (const overlay of own) visit(overlay);
+      }
+      for (const child of rest) visit(child);
+      // Not met under this view: where they are.
+      for (const [after, overlay] of overlays) {
+        const list = waiting.get(after);
+        const i = list ? list.indexOf(overlay) : -1;
+        if (i < 0) continue;
+        list.splice(i, 1);
+        if (!list.length) waiting.delete(after);
+        visit(overlay);
+      }
+    };
+    visit(scope);
+    return out;
   }
 
   keyUp(e) {
@@ -10065,6 +10461,39 @@ class Player {
     return el?.closest(".nsh-selectable") ?? this.textAt(el);
   }
 
+  /** The list marker of each selectable text (as
+   * `nsh_core::selection::marker_of`): the last unselectable text of its
+   * area before it, when that is short (up to 4 characters, one line) and
+   * drawn to its left on its first row (a list item's `•`, `2.` or `a)`). */
+  listMarkers() {
+    const out = new Map();
+    let chrome = null;
+    let last = null;
+    for (const run of this.root.querySelectorAll(".nsh-run")) {
+      const el = run.parentNode;
+      if (el === last) continue;
+      last = el;
+      const area = this.areaOf(el);
+      if (!area) continue;
+      if (!this.selectableText(run)) {
+        chrome = { el, area };
+        continue;
+      }
+      if (!chrome) continue;
+      const { el: c, area: chromeArea } = chrome;
+      chrome = null;
+      if (chromeArea !== area) continue;
+      const text = c.textContent.trim();
+      if (!text || [...text].length > 4 || text.includes("\n")) continue;
+      const scale = area.offsetHeight ? area.getBoundingClientRect().height / area.offsetHeight : 1;
+      const at = c.getBoundingClientRect();
+      const frame = el.getBoundingClientRect();
+      const beside = at.right <= frame.left + scale && at.top < frame.top + 24 * scale && frame.top < at.bottom;
+      if (beside) out.set(el, text);
+    }
+    return out;
+  }
+
   /** What copying the selection in text gives: its runs in order, each
    * line's break after its last run (`_after`) and a newline between
    * texts; absolutely placed runs would each be a line of their own. In a
@@ -10094,7 +10523,11 @@ class Player {
       if (!sel?.rangeCount || sel.isCollapsed || !this.root.contains(sel.anchorNode)) return null;
       range = sel.getRangeAt(0);
     }
-    let out = "";
+    // The copy's rows, each its texts' cells (side by side texts are a
+    // tab apart) and whether a block gap lies above it: a blank line
+    // goes between two single-text rows a gap of `BLOCK_BREAK` or more
+    // apart (two paragraphs), as on the native platforms.
+    const rows = [];
     let last = null;
     let lastArea = null;
     let lastBox = null;
@@ -10126,19 +10559,33 @@ class Player {
       const area = this.areaOf(run.parentNode);
       if (last !== run.parentNode) {
         const box = area ? run.parentNode.getBoundingClientRect() : null;
+        const cells = rows.at(-1)?.cells;
         if (last && area && area === lastArea && run.parentNode._props?.continuesText) {
-          out = out.replace(/\n$/, "");
+          cells[cells.length - 1] = cells.at(-1).replace(/\n$/, "");
         } else if (last && area && area === lastArea && box.top < lastBox.bottom && lastBox.top < box.bottom) {
-          out = out.replace(/\n$/, "") + "\t";
-        } else if (last && !out.endsWith("\n")) out += "\n";
+          cells[cells.length - 1] = cells.at(-1).replace(/\n$/, "");
+          cells.push("");
+        } else {
+          const scale = area && area.offsetHeight ? area.getBoundingClientRect().height / area.offsetHeight : 1;
+          const gap = !!last && !!area && area === lastArea && (box.top - lastBox.bottom) / scale >= BLOCK_BREAK - 0.5;
+          rows.push({ cells: [""], gap });
+        }
         last = run.parentNode;
         lastArea = area;
         lastBox = box;
       }
-      out += s;
+      const cells = rows.at(-1).cells;
+      cells[cells.length - 1] += s;
     };
+    let markers = null;
     for (const [run, text, from, to] of reached) {
       const span = covered.get(run.parentNode);
+      // A text taken from its start gets its list marker before it.
+      if (from === 0 && from < to) {
+        markers ??= this.listMarkers();
+        const marker = markers.get(run.parentNode);
+        if (marker && run === run.parentNode.querySelector(".nsh-run")) write(run, marker + " ");
+      }
       const copies = (before) => span ? copiesAround(run.parentNode._copyTexts, run._run, before, span[0], span[1]) : "";
       write(run, copies(true));
       if (from < to) {
@@ -10154,6 +10601,15 @@ class Player {
       if (from < to && to === text.length && run._after) write(run, run._after);
     }
     if (!found) return null;
+    let out = "";
+    rows.forEach((row, n) => {
+      if (n > 0) {
+        const block = row.gap && row.cells.length === 1 && rows[n - 1].cells.length === 1;
+        const breaks = block ? "\n\n" : "\n";
+        while (!out.endsWith(breaks)) out += "\n";
+      }
+      out += row.cells.join("\t");
+    });
     return given ? out : out.replace(/\s+$/, "");
   }
 
@@ -10230,10 +10686,11 @@ class Player {
     if (last && last !== area) {
       this._selectedArea = null;
       if (last._selectedText && last._events?.has("onSelectionChange") && last.isConnected) {
-        this.event(last._id, "onSelectionChange", { text: "", start: 0 });
+        this.event(last._id, "onSelectionChange", { text: "", start: 0, dragging: false });
       }
       last._selectedText = "";
       last._selectedBox = "";
+      last._selectedDragging = false;
     }
     if (!area) return;
     this._selectedArea = area;
@@ -10241,10 +10698,16 @@ class Player {
     const text = this.selectedText(area) ?? "";
     const box = text ? this.selectionBounds(area) : null;
     const key = box ? box.join() : "";
-    if (text === (area._selectedText ?? "") && key === (area._selectedBox ?? "")) return;
+    const dragging = Boolean(text && this._selectionDrag?.area === area);
+    if (
+      text === (area._selectedText ?? "")
+      && key === (area._selectedBox ?? "")
+      && dragging === (area._selectedDragging ?? false)
+    ) return;
     area._selectedText = text;
     area._selectedBox = key;
-    const payload = { text, start: text ? this.selectionStart(area) : 0 };
+    area._selectedDragging = dragging;
+    const payload = { text, start: text ? this.selectionStart(area) : 0, dragging };
     if (box) {
       const [x, y, width, height] = box;
       payload.bounds = { origin: { x, y }, size: { width, height } };
@@ -10701,6 +11164,7 @@ class Player {
     const h = !!el._horizontal;
     if (target == null || Math.abs(target - (h ? el.scrollLeft : el.scrollTop)) < 1) return false;
     el._momentum = true;
+    el._momentumAt = el._scrolledAt = performance.now();
     this.scrollEvent(el, "onMomentumStart");
     el.scrollTo({ [h ? "left" : "top"]: target, behavior: "smooth" });
     return true;
@@ -10850,22 +11314,17 @@ class Player {
           meta.push({ name: f.name, type: f.type, size: b ? b.byteLength : f.size, read: !!b, lastModified: f.lastModified });
           if (b) parts.push(b);
         });
+        buffers.length = 0;
         this.fileDrop(el, 1, { mimeTypes, x, y, files: meta }, parts);
       });
     });
   }
 
-  /** Sends a file drag (`kind` 0: enter, 1: drop) of `el` to the engine, with the read files' bytes. */
+  /** Sends a file drag (`kind` 0: enter, 1: drop) of `el` to the engine,
+   * with the read files' bytes, each file on its own (`withFiles`). */
   fileDrop(el, kind, info, parts) {
-    const size = parts.reduce((n, b) => n + b.byteLength, 0);
-    const bytes = new Uint8Array(size);
-    let at = 0;
-    for (const b of parts) {
-      bytes.set(b, at);
-      at += b.byteLength;
-    }
     const json = JSON.stringify(info);
-    this.call(() => this.withStrings([json, bytes], (jp, jl, bp, bl) => this.wasm.nsh_file_drop(el._id, kind, jp, jl, bp, bl)));
+    this.call(() => this.withStrings([json], (jp, jl) => this.withFiles(parts, (fp, fl) => this.wasm.nsh_file_drop(el._id, kind, jp, jl, fp, fl))));
   }
 
   /** Effective CSS zoom factor on `el` (accumulated through ancestors). */
@@ -10956,6 +11415,10 @@ class Player {
       e.preventDefault();
       return;
     }
+    if (e.button === 0 && e.detail === 3 && this.selectParagraph(e.target)) {
+      e.preventDefault();
+      return;
+    }
     if (this.editable(e.target)) return;
     // A press on an input around its field (its padding) is the field's,
     // as on Linux and Windows: it takes the focus there, from a click as it
@@ -10983,6 +11446,68 @@ class Player {
     if (!document.hasFocus()) window.focus();
   }
 
+  /** A triple click in selectable text selects the paragraph under it, as
+   * on a page: the text's characters from its last hard break before the
+   * press to the next. A browser selects the line instead (each line is
+   * an absolutely placed run, a block of its own). False when `target` is
+   * no selectable text's. */
+  selectParagraph(target) {
+    const run = target?.closest?.(".nsh-run");
+    if (!run || !this.selectableText(run) || run.closest(".nsh-noselect")) return false;
+    const [first, last] = paragraphRuns(run);
+    const start = runEdge(first, false);
+    const end = runEdge(last, true);
+    if (!start || !end) return false;
+    getSelection()?.setBaseAndExtent(...start, ...end);
+    return true;
+  }
+
+  /** A primary mouse button's press, moves and release: where a drag that
+   * selects text went down and where it is (viewport points) while the
+   * button is held. On the release the selection is mended once more, as
+   * the drag left it. */
+  textDragPointer(e) {
+    if (e.pointerType !== "mouse") return;
+    if (e.type === "pointerdown") {
+      this.textDrag = e.button === 0 && this.editable(e.target)
+        ? { from: [e.clientX, e.clientY], to: [e.clientX, e.clientY] }
+        : null;
+      return;
+    }
+    if (!this.textDrag) return;
+    this.textDrag.to = [e.clientX, e.clientY];
+    if (e.type === "pointerup") {
+      this.mendTextSelection();
+      this.textDrag = null;
+    }
+  }
+
+  /** While a mouse drag selects text: an end of the selection whose point
+   * is beside a text's lines (over the text's element, on none of its
+   * runs) goes where that point is on the lines (`textCaretAt`). A browser
+   * hit-tests such a point (past the end of a line, between two lines) to
+   * the element, before every run, so a drag past the end of a short last
+   * line selected back to the text's start. The selection is set only
+   * when an end moves, so the `selectionchange` it makes mends nothing
+   * and sets nothing again. True when it was set. */
+  mendTextSelection() {
+    const drag = this.textDrag;
+    const sel = getSelection();
+    if (!drag || !sel?.rangeCount) return false;
+    const mend = ([x, y]) => {
+      const el = document.elementFromPoint(x, y);
+      if (!el || !this.root.contains(el) || !el.querySelector(":scope > .nsh-run") || !this.selectableText(el)) return null;
+      return textCaretAt(el, x, y);
+    };
+    const anchor = mend(drag.from);
+    const focus = mend(drag.to);
+    const [a, ao] = anchor ?? [sel.anchorNode, sel.anchorOffset];
+    const [f, fo] = focus ?? [sel.focusNode, sel.focusOffset];
+    if (a === sel.anchorNode && ao === sel.anchorOffset && f === sel.focusNode && fo === sel.focusOffset) return false;
+    sel.setBaseAndExtent(a, ao, f, fo);
+    return true;
+  }
+
   pointerDown(e) {
     this.lastPointer = e.pointerType;
     // The field this press makes the app focus, if any (`mouseDown`).
@@ -11003,6 +11528,9 @@ class Player {
     // A drag selects in selectable text and fields instead of panning a
     // zoomable view.
     const selects = this.editable(e.target);
+    if (this._selectionDrag == null && e.isPrimary !== false && this.areaSelects(e.target)) {
+      this._selectionDrag = { id: e.pointerId, area: this.areaOf(e.target) };
+    }
     // A press elsewhere clears a selection in text, as on a web page (the
     // browser does not, as presses here select nothing).
     const sel = getSelection();
@@ -11232,7 +11760,7 @@ class Player {
         p.at = [p.scroll.scrollLeft, p.scroll.scrollTop];
         p.dragged = [0, 0];
         p.handoff = [null, null];
-        cancelAnimationFrame(p.scroll._zoomAnimation);
+        this.stopZoom(p.scroll);
         this.drive(p.scroll, 1);
         this.scrollEvent(p.scroll, "onScrollDragStart");
       }
@@ -11389,6 +11917,10 @@ class Player {
   }
 
   pointerUp(e, cancelled) {
+    if (this._selectionDrag != null && e.pointerId === this._selectionDrag.id) {
+      this._selectionDrag = null;
+      this.areaSelectionChanged();
+    }
     if (e.pointerType === "mouse") {
       this.hoverButtons = e.buttons;
       // Before the press's end, as the desktops report it, and for every
@@ -11492,10 +12024,11 @@ class Player {
       s.scrollLeft += w * dt;
       v *= Math.pow(0.995, dt);
       w *= Math.pow(0.995, dt);
-      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) requestAnimationFrame(step);
+      s._panGlide = 0;
+      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) s._panGlide = requestAnimationFrame(step);
       else end();
     };
-    requestAnimationFrame(step);
+    s._panGlide = requestAnimationFrame(step);
   }
 
   startTwoFinger() {
@@ -11532,7 +12065,7 @@ class Player {
   /** Two fingers on a zoomable scroll view: the content point between them stays between them as they spread and move. */
   startPinchZoom(el, a, b) {
     for (const p of [a, b]) this.pressOut(p, false);
-    cancelAnimationFrame(el._zoomAnimation);
+    this.stopZoom(el);
     const [left, top] = this.corner(el, a.layer);
     const fx = (a.x + b.x) / 2 - left;
     const fy = (a.y + b.y) / 2 - top;

@@ -26,11 +26,10 @@ use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
     RichEditorSelection, RichEditorUnreadFile,
     geometry::{DOC, Geometry, Hit, Shifts, slot_id},
+    geometry_handle::{LocalGeometry, attach_geometry},
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
-    session::{
-        EditorSession, NodeViews, ViewGeometry, ViewRequest, parse_paste, paste_transaction,
-    },
+    session::{EditorSession, NodeViews, ViewRequest, parse_paste, paste_transaction},
     table::{TableGesture, TablePreview},
 };
 use crate::{
@@ -59,6 +58,10 @@ const SINK_LIMIT: usize = 256;
 /// How much of the text before the caret the sink holds on iOS, at most
 /// (bytes, [`Rv::sink_context`]).
 const SINK_CONTEXT: usize = 128;
+
+/// Maximum number of superseded sink texts retained until the platform's
+/// next report (`Sink::emptied`).
+const SINK_STALE_LIMIT: usize = 16;
 
 /// How long a forward move of the sink's own caret waits for the text it
 /// may belong to (`sink_selection`).
@@ -162,7 +165,7 @@ pub(crate) struct SelRects {
 
 /// The content's offset from the page (content less page) and the scroll
 /// offset it was noted at.
-type PageOffset = (Point<Points>, Points);
+pub(super) type PageOffset = (Point<Points>, Points);
 
 /// A press being dragged.
 #[derive(Debug, Clone)]
@@ -208,8 +211,15 @@ struct Sink {
     /// The sink's own caret as the platform last reported it (UTF-16), to
     /// be read against the text it belongs to (`follow_sink_caret`).
     reported: Option<u32>,
-    /// The text the platform last reported, once the sink was set since.
-    emptied: Option<String>,
+    /// Texts the sink may still hold on the platform after `empty_sink`
+    /// changed it since the platform's last report: index 0 is the text the
+    /// platform last reported, followed by any intermediate context values
+    /// committed before a later `empty_sink` replaced them. Kept until the
+    /// platform shows which text it holds: with the text it reports next, or
+    /// a caret the editor follows, read in the value set
+    /// (`follow_sink_caret`). Meanwhile a move of the sink's caret waits for
+    /// an edit's text (`sink_selection`).
+    emptied: Vec<String>,
     composing: bool,
     /// The composition whose commit is still to come (its id).
     composition: Option<i64>,
@@ -222,7 +232,9 @@ struct Sink {
     /// The range of its text (UTF-16) the platform said it is about to
     /// delete, read with the text it reports next (`sink_edited`): iOS
     /// says where each deletion is, which the text after it cannot (a
-    /// deletion in "hello" reads "helo" whichever "l" went).
+    /// deletion in "hello" reads "helo" whichever "l" went). The caret
+    /// it reports at the range's start before that text is the
+    /// deletion's own, not a move to follow (`sink_selection`).
     deletion: Option<(usize, usize)>,
 }
 
@@ -233,6 +245,19 @@ impl Sink {
         let before = &self.text[..self.caret.unwrap_or(self.text.len())];
         before.ends_with(context) && (before.is_empty() || !context.is_empty())
     }
+
+    /// Records a prior sink text that may still be live on the platform until
+    /// the next change report arrives, keeping index 0 (the text the platform
+    /// last reported) and the most recent intermediate values.
+    fn record_emptied(&mut self, held: String) {
+        if self.emptied.last().is_some_and(|last| last == &held) {
+            return;
+        }
+        if self.emptied.len() >= SINK_STALE_LIMIT {
+            self.emptied.remove(1);
+        }
+        self.emptied.push(held);
+    }
 }
 
 /// Whether the sink holds the text before the caret ([`Rv::sink_context`])
@@ -240,9 +265,11 @@ impl Sink {
 /// up to words) only over text it sees before the input's caret; in an
 /// empty input it deletes once. On macOS, input methods that put a space
 /// between Chinese and Latin text read the character before the caret
-/// from it.
+/// from it. On Android, Gboard's space-bar cursor control moves the caret
+/// only through text the input reports around it; in an empty input it
+/// does nothing.
 fn sink_holds_context() -> bool {
-    matches!(os(), Os::Ios | Os::MacOs)
+    matches!(os(), Os::Ios | Os::MacOs | Os::Android)
 }
 
 /// How much of the text before the caret the sink holds ([`SINK_CONTEXT`]):
@@ -254,6 +281,49 @@ fn sink_context_limit() -> usize {
 }
 
 /// The view's controller. Cloned into the closures that need it.
+#[derive(Clone, Copy)]
+struct ScrollWait {
+    pending: bool,
+    /// Generation of the active scroll request (non-zero).
+    epoch: u64,
+    /// `epoch` for which an `after_answer` callback is currently queued (0 if none).
+    queued_epoch: u64,
+    /// `epoch` for which a bounded `next_frame` fallback is already armed (0 if none).
+    measure_fallback_epoch: u64,
+    /// Off-window estimated jumps issued for the active request.
+    unmounted_jumps: u8,
+    /// Editable node-view slots whose async origin measurement is in flight.
+    measuring_slots: u32,
+}
+
+impl Default for ScrollWait {
+    fn default() -> Self {
+        Self {
+            pending: false,
+            epoch: 1,
+            queued_epoch: 0,
+            measure_fallback_epoch: 0,
+            unmounted_jumps: 0,
+            measuring_slots: 0,
+        }
+    }
+}
+
+/// RAII guard keeping `ScrollWait::measuring_slots` elevated until an editable
+/// node-view slot finishes its async `measure()` round-trip or unmounts.
+pub(super) struct SlotMeasure(Rv);
+
+impl Drop for SlotMeasure {
+    fn drop(&mut self) {
+        let mut wait = self.0.scroll_wait.get();
+        wait.measuring_slots = wait.measuring_slots.saturating_sub(1);
+        self.0.scroll_wait.set(wait);
+        if wait.measuring_slots == 0 && wait.pending {
+            self.0.schedule_scroll(false);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Rv {
     pub(crate) session: EditorSession,
@@ -320,8 +390,12 @@ pub(crate) struct Rv {
     pub(crate) document_size: Signal<Size<Points>>,
     /// A drag scrolling on its own past the viewport's edge.
     autoscroll: Rc<RefCell<AutoScroll>>,
-    /// The state's scroll request was not carried out yet.
-    scroll_pending: Rc<Cell<bool>>,
+    /// Pending scroll-to-selection state and in-flight slot measurement count.
+    scroll_wait: Rc<Cell<ScrollWait>>,
+    /// Component owner used to schedule post-layout `after_answer` scrolls.
+    scroll_owner: Owner,
+    /// The top-level block index range currently mounted by `doc_window`.
+    pub(super) mounted_window: Rc<Cell<(usize, usize)>>,
     blink_task: Rc<RefCell<Option<Spawned<()>>>>,
     base_keymap: Rc<Keymap>,
     /// A press on a table's handle or grip being dragged.
@@ -390,7 +464,9 @@ impl Rv {
             content_height: signal(px(0.0)),
             document_size: signal(Size::default()),
             autoscroll: Rc::default(),
-            scroll_pending: Rc::default(),
+            scroll_wait: Rc::default(),
+            scroll_owner: Owner::current(),
+            mounted_window: Rc::default(),
             blink_task: Rc::default(),
             base_keymap: Rc::new(base_keymap),
             table_gesture: Rc::default(),
@@ -435,19 +511,21 @@ impl Rv {
                 notified.update(|n| *n += 1);
             }
         });
-        let geometry = self.session.attach_geometry(Arc::new(GeometryHandle {
-            thread: std::thread::current().id(),
-            geo: self.geo.clone(),
-            tree: self.tree.clone(),
-            state: self.st.clone(),
-            pointer: self.pointer.clone(),
-            scrolled: self.scrolled.clone(),
-        }));
+        let geometry = attach_geometry(
+            &self.session,
+            LocalGeometry {
+                geo: self.geo.clone(),
+                state: self.st.clone(),
+                tree: self.tree.clone(),
+                pointer: self.pointer.clone(),
+                scrolled: self.scrolled.clone(),
+            },
+        );
         let session = self.session.clone();
         cleanup(move || {
             session.unsubscribe(id);
             session.unsubscribe(hook);
-            session.unsubscribe(geometry);
+            drop(geometry);
             session.set_focused(false);
         });
         let rv = self.clone();
@@ -523,13 +601,15 @@ impl Rv {
                 );
             }
         });
-        // Scrolls the selection into view once its place is known.
+        // Retries a pending scroll once initial viewport sizing or a newly
+        // windowed block's layout lands.
         let rv = self.clone();
         effect(move || {
             rv.layout_rev.get();
-            rv.sel_rev.get();
-            if rv.scroll_pending.get() {
-                untracked(|| rv.scroll_into_view());
+            rv.viewport.get();
+            let wait = rv.scroll_wait.get();
+            if wait.pending && wait.measuring_slots == 0 {
+                rv.schedule_scroll(false);
             }
         });
         let rv = self.clone();
@@ -594,7 +674,11 @@ impl Rv {
             self.touch_follow();
         }
         if state.scroll_to_selection() != old.scroll_to_selection() {
-            self.scroll_pending.set(true);
+            let mut wait = self.scroll_wait.get();
+            wait.pending = true;
+            wait.unmounted_jumps = 0;
+            self.scroll_wait.set(wait);
+            self.schedule_scroll(true);
         }
         if doc_changed {
             self.cx.emit(RichEditorEvent::Change(RichEditorChange {
@@ -988,9 +1072,14 @@ impl Rv {
     /// The sink's text changed: what was deleted and typed since.
     pub(crate) fn sink_changed(&self, text: &str) {
         // Platforms report the uncommitted text (pinyin, kana) as the sink's
-        // while it lasts; the document takes only the commit.
+        // while it lasts; the document takes only the commit. Any prior sink
+        // text that is no longer a prefix of what the platform now reports is
+        // gone from the platform and must not match the later commit.
         if self.sink.borrow().composing {
-            self.sink.borrow_mut().held = Some(text.to_owned());
+            let mut sink = self.sink.borrow_mut();
+            sink.emptied.retain(|old| text.starts_with(old.as_str()));
+            sink.held = Some(text.to_owned());
+            drop(sink);
             self.sink_value.set(text.to_owned());
             return;
         }
@@ -1010,14 +1099,16 @@ impl Rv {
             // unless the platform moved the sink's own caret since
             // (`follow_sink_caret`, the keyboard's trackpad).
             let set_caret = sink.caret.take().unwrap_or(set.len());
-            let emptied = sink.emptied.take();
+            let emptied = std::mem::take(&mut sink.emptied);
             // A deletion the platform said it makes, where it makes it: read
             // against the text it held, the value set or, when it dropped
-            // that, the text it last reported.
+            // that, one of the texts it may still hold.
             let exact = sink.deletion.take().and_then(|range| {
                 exact_deletion(&set, set_caret, range, text).or_else(|| {
-                    let old = emptied.as_deref()?;
-                    exact_deletion(old, old.len(), range, text)
+                    emptied
+                        .iter()
+                        .rev()
+                        .find_map(|old| exact_deletion(old, old.len(), range, text))
                 })
             });
             if let Some((edit, aligned)) = exact {
@@ -1027,26 +1118,31 @@ impl Rv {
                 sink.editing = holds_context;
                 (edit, sink.composition.is_some(), !aligned)
             } else {
-                let (base, caret) = match emptied {
-                    // The platform dropped the value set: the text still extends
-                    // what it last reported, at least as far as it extends the
-                    // value set (read against the value set, the edit would have
-                    // typed again the text the platform held). A text equal to
-                    // what it held was typed again into the emptied sink:
-                    // platforms report each edit, so an edit to the text the
-                    // platform kept would show. Linux reports the edits made
-                    // before it is idle as one: there, the text deleted and typed
-                    // again before the empty value arrives reads the same, and is
-                    // inserted a second time.
-                    Some(old)
-                        if text != old
+                let set_prefix = common_prefix(&set, text);
+                // The platform dropped the latest value set: the text still
+                // extends a prior text it held (either what it last reported or
+                // an intermediate context value it already applied before a
+                // subsequent `empty_sink`), at least as far as it extends the
+                // latest value set. A text equal to what it held was typed
+                // again into the emptied sink: platforms report each edit, so
+                // an edit to the text the platform kept would show. Linux
+                // reports the edits made before it is idle as one: there, the
+                // text deleted and typed again before the empty value arrives
+                // reads the same, and is inserted a second time.
+                let matched = emptied
+                    .into_iter()
+                    .filter(|old| {
+                        text != old
                             && text.starts_with(old.as_str())
-                            && old.len() >= common_prefix(&set, text) =>
-                    {
+                            && (old.len() > set_prefix || (set_prefix == 0 && old.is_empty()))
+                    })
+                    .max_by_key(String::len);
+                let (base, caret) = match matched {
+                    Some(old) => {
                         let len = old.len();
                         (old, len)
                     }
-                    Some(_) | None => (set, set_caret),
+                    None => (set, set_caret),
                 };
                 let edit = sink_edit(&base, caret, text);
                 sink.reported = None;
@@ -1105,12 +1201,28 @@ impl Rv {
     /// goes in where the caret is drawn. While an input method composes
     /// its caret is the composition's; a selection in the sink, a move past
     /// what the sink is known to hold (its text is reported after it) or
-    /// across text the document does not show the same way is left alone.
+    /// across text the document does not show the same way is left alone,
+    /// and so is the caret at the start of a deletion the platform
+    /// announced ([`Sink::deletion`]): the deletion's text, which may come
+    /// a turn later, puts it there.
     pub(crate) fn sink_selection(&self, selection: &nsh_core::element::Selection) {
-        let forward = {
+        let wait = {
             let mut sink = self.sink.borrow_mut();
             sink.reported = None;
             if sink.composing || selection.start != selection.end {
+                return;
+            }
+            // The caret a deletion leaves, at the start of the range the
+            // platform announced (`sink_key`): UIKit reports it before the
+            // deletion's text, which the engine may take a turn later.
+            // Followed, the editor's caret would step back over the text
+            // about to go, and the deletion, made at the editor's caret
+            // (`sink_edited`), would take the text before it ("abcd|" to
+            // "ab|d").
+            if sink
+                .deletion
+                .is_some_and(|(start, _)| start == selection.end as usize)
+            {
                 return;
             }
             // Where the editor's caret already stands for (typing at it), or
@@ -1123,18 +1235,20 @@ impl Rv {
                 return;
             }
             sink.reported = Some(selection.end);
-            to > from
+            to > from || !sink.emptied.is_empty()
         };
         // AppKit reports the caret an insertion leaves before the insertion's
         // text, which may come a turn later: a change of the text drops the
         // report (it puts the caret there itself), and a move forward, as an
-        // insertion's report reads, waits for one. A move back (an input
-        // method stepping into the pair it typed) is read next turn.
-        let delay = if forward {
-            SINK_TEXT_WAIT
-        } else {
-            Duration::ZERO
-        };
+        // insertion's report reads, waits for one. So does any move while the
+        // platform may still hold a text it held before the value set
+        // (`Sink::emptied`): an edit made there drops the value, and its caret,
+        // read in the value set, can read as a move either way. Followed at
+        // once, it would drop the texts kept, and the edit's text, read
+        // against the value set, would delete the text before the caret.
+        // Otherwise a move back (an input method stepping into the pair it
+        // typed) is read next turn.
+        let delay = if wait { SINK_TEXT_WAIT } else { Duration::ZERO };
         let rv = self.clone();
         drop(set_timeout(delay, move || rv.follow_sink_caret()));
     }
@@ -1204,6 +1318,13 @@ impl Rv {
         self.dispatch(tr);
         let mut sink = self.sink.borrow_mut();
         sink.caret = (to < sink.text.len()).then_some(to);
+        // The caret was read in the value set and no edit came with it
+        // (`sink_selection` waited for one): the platform holds that value,
+        // and what it reports next is read against it. Read against the text
+        // it held before, a letter typed at the value's start would type all
+        // of the value again: UIKit's floating cursor (the keyboard's
+        // trackpad) starts by putting the sink's caret there.
+        sink.emptied.clear();
     }
 
     /// Empties the sink, unless an input method is composing there or its
@@ -1218,10 +1339,10 @@ impl Rv {
         sink.caret = None;
         sink.reported = None;
         let held = std::mem::replace(&mut sink.text, context.clone());
-        // Kept until the platform's next report: the text it last reported,
-        // which it still holds if it drops the values set since (an edit
-        // made before they arrived), not a value set and replaced since.
-        sink.emptied.get_or_insert(held);
+        // Kept until the platform shows which text it holds (`Sink::emptied`):
+        // both the text it last reported and any intermediate context value it
+        // may already have applied before this replacement arrives.
+        sink.record_emptied(held);
         drop(sink);
         self.sink_value.set(context);
     }
@@ -1555,7 +1676,7 @@ impl Rv {
                 Ok(p) => Selection::near(&p, m.dir),
                 Err(_) => return,
             };
-            return self.set_selection(next, false);
+            return self.set_selection(next, true);
         }
         // Up and down from a selected node leave it on that side, as
         // ProseMirror moves out of a node selection.
@@ -3084,28 +3205,138 @@ impl Rv {
         handle.scroll_to(Point::new((*offset + delta).max(px(0.)), px(0.)), false);
     }
 
+    /// Schedules a post-layout scroll inside the current commit's merged
+    /// `after_answer` round, after this round's `on_layout` and `on_text_layout`
+    /// events have been delivered.
+    ///
+    /// `fresh_request` advances `epoch` so a newer scroll request waits for its
+    /// own commit boundary; retries for the same request coalesce when an
+    /// `after_answer` callback is already queued for the current epoch.
+    pub(crate) fn schedule_scroll(&self, fresh_request: bool) {
+        let mut wait = self.scroll_wait.get();
+        let target = if fresh_request {
+            wait.epoch = wait.epoch.wrapping_add(1).max(1);
+            wait.epoch
+        } else {
+            if wait.queued_epoch == wait.epoch {
+                return;
+            }
+            wait.epoch
+        };
+        wait.queued_epoch = target;
+        self.scroll_wait.set(wait);
+        let rv = self.clone();
+        self.scroll_owner.run(|| {
+            after_answer(move || {
+                let mut wait = rv.scroll_wait.get();
+                if wait.queued_epoch == target {
+                    wait.queued_epoch = 0;
+                    rv.scroll_wait.set(wait);
+                }
+                if wait.epoch == target && wait.pending {
+                    rv.scroll_into_view(false);
+                }
+            });
+        });
+    }
+
+    /// Marks an editable node-view slot origin measurement as in flight until
+    /// the returned guard drops (on measurement completion or unmount).
+    pub(super) fn begin_slot_measure(&self) -> SlotMeasure {
+        let mut wait = self.scroll_wait.get();
+        wait.measuring_slots = wait.measuring_slots.saturating_add(1);
+        self.scroll_wait.set(wait);
+        SlotMeasure(self.clone())
+    }
+
+    fn clear_scroll_pending(&self) {
+        let mut wait = self.scroll_wait.get();
+        wait.pending = false;
+        self.scroll_wait.set(wait);
+    }
+
+    fn scroll_target_rect(&self, state: &EditorState) -> Option<Bounds<Points>> {
+        use crate::rich_editor::state::SelectionKind;
+        let sel = state.selection();
+        match sel.kind() {
+            SelectionKind::Node(_) => self.node_selection_box(),
+            SelectionKind::Text(_) => self.caret_rect(),
+            SelectionKind::All(_) => self.block_edge_rect(sel.head()),
+            SelectionKind::Custom(_) => {
+                if let Some(cells) = sel.as_custom::<CellSelection>() {
+                    self.node_box(cells.head_cell().pos)
+                } else {
+                    self.caret_rect()
+                        .or_else(|| self.block_edge_rect(sel.head()))
+                }
+            }
+        }
+    }
+
     /// Scrolls the head into view, once it is laid out: a selected node
     /// whole, as ProseMirror scrolls its DOM node, else the caret.
-    fn scroll_into_view(&self) {
-        let state = self.session.state();
+    fn scroll_into_view(&self, allow_measuring: bool) {
+        let state = self.st.borrow().clone();
         if state
             .plugins()
             .iter()
             .any(|p| p.handle_scroll_to_selection(&state))
         {
-            self.scroll_pending.set(false);
+            self.clear_scroll_pending();
             return;
         }
-        let Some(caret) = self.node_selection_box().or_else(|| self.caret_rect()) else {
-            return;
-        };
-        self.scroll_pending.set(false);
-        self.scroll_selected_cell(&state, caret);
-        let top = self.scroll_y.get_untracked();
         let height = self.viewport.get_untracked().height;
         if height <= px(0.0) {
             return;
         }
+        if let Some((y, h)) = super::render::unmounted_block_span(self, state.selection().head()) {
+            let top = self.scroll_y.get_untracked();
+            let target = if y < top {
+                Some(y.max(px(0.0)))
+            } else if y + h > top + height {
+                Some((y + h - height).max(px(0.0)))
+            } else {
+                None
+            };
+            let mut wait = self.scroll_wait.get();
+            if let Some(target) = target
+                && (target - top).0.abs() > 0.5
+                && wait.unmounted_jumps < 2
+            {
+                wait.unmounted_jumps += 1;
+                self.scroll_wait.set(wait);
+                self.scroll.scroll_to(Point::new(px(0.0), target), false);
+            } else {
+                self.clear_scroll_pending();
+            }
+            return;
+        }
+        if !allow_measuring && self.scroll_wait.get().measuring_slots > 0 {
+            let mut wait = self.scroll_wait.get();
+            if wait.measure_fallback_epoch != wait.epoch {
+                let target = wait.epoch;
+                wait.measure_fallback_epoch = target;
+                self.scroll_wait.set(wait);
+                let rv = self.clone();
+                self.scroll_owner.run(|| {
+                    spawn(async move {
+                        next_frame().await;
+                        let wait = rv.scroll_wait.get();
+                        if wait.epoch == target && wait.pending {
+                            rv.scroll_into_view(true);
+                        }
+                    });
+                });
+            }
+            return;
+        }
+        let Some(caret) = self.scroll_target_rect(&state) else {
+            self.clear_scroll_pending();
+            return;
+        };
+        self.clear_scroll_pending();
+        self.scroll_selected_cell(&state, caret);
+        let top = self.scroll_y.get_untracked();
         let y = if caret.origin.y < top {
             caret.origin.y
         } else if caret.origin.y + caret.size.height > top + height {
@@ -4172,113 +4403,9 @@ impl Wake {
     }
 }
 
-/// The view's geometry, answering the session's queries
-/// ([`ViewGeometry`]) in the content box's points. The geometry lives on
-/// the engine thread the view runs on; asked from any other, it answers
-/// nothing.
-struct GeometryHandle {
-    thread: std::thread::ThreadId,
-    geo: Rc<RefCell<Geometry>>,
-    tree: Rc<RefCell<Tree>>,
-    state: Rc<RefCell<EditorState>>,
-    pointer: Rc<Cell<Option<PageOffset>>>,
-    scrolled: Rc<Cell<Points>>,
-}
-
-// SAFETY: the `Rc`s are only touched on `thread`, the engine thread that
-// made them (every method checks it first); other threads only move the
-// handle and drop the session's `Arc` of it, and the view, which owns the
-// other references, unregisters it on that thread before it goes.
-unsafe impl Send for GeometryHandle {}
-// SAFETY: as for `Send`: shared access reads the `Rc`s on `thread` only.
-unsafe impl Sync for GeometryHandle {}
-
-impl GeometryHandle {
-    fn here(&self) -> bool {
-        std::thread::current().id() == self.thread
-    }
-
-    /// The content point less the page point now: the offset the pointer
-    /// last showed, moved by the scroll since.
-    fn page_shift(&self) -> Option<Point<Points>> {
-        let (shift, scroll) = self.pointer.get()?;
-        Some(Point::new(
-            shift.x,
-            shift.y + (self.scrolled.get() - scroll),
-        ))
-    }
-}
-
-impl ViewGeometry for GeometryHandle {
-    fn coords_at_pos(&self, pos: usize) -> Option<Bounds<Points>> {
-        if !self.here() {
-            return None;
-        }
-        self.geo.borrow().caret_rect(pos, Affinity::Downstream)
-    }
-
-    fn pos_at_coords(&self, point: Point<Points>) -> Option<usize> {
-        if !self.here() {
-            return None;
-        }
-        match self.geo.borrow().hit(point)? {
-            Hit::Text(pos, _) | Hit::Node(pos) => Some(pos),
-        }
-    }
-
-    fn selection_rect(&self) -> Option<Bounds<Points>> {
-        if !self.here() {
-            return None;
-        }
-        let (from, to, node) = {
-            let state = self.state.borrow();
-            let sel = state.selection();
-            (sel.from(), sel.to(), sel.as_node().is_some())
-        };
-        // A node selection's box is its node's: a block atom has no text.
-        if node {
-            return self.node_rect(from);
-        }
-        let geo = self.geo.borrow();
-        if from == to {
-            return geo.caret_rect(from, Affinity::Downstream);
-        }
-        geo.range_rects(from, to)
-            .into_iter()
-            .reduce(|a, b| a.union(&b))
-    }
-
-    fn page_shift(&self) -> Option<Point<Points>> {
-        if !self.here() {
-            return None;
-        }
-        GeometryHandle::page_shift(self)
-    }
-
-    fn table_viewport(&self, pos: usize) -> Option<Bounds<Points>> {
-        if !self.here() {
-            return None;
-        }
-        let id = self.tree.borrow().id_at(pos)?;
-        self.geo.borrow().table_viewport(id)
-    }
-
-    fn node_rect(&self, pos: usize) -> Option<Bounds<Points>> {
-        if !self.here() {
-            return None;
-        }
-        node_box(
-            &self.tree.borrow(),
-            &self.geo.borrow(),
-            &self.state.borrow(),
-            pos,
-        )
-    }
-}
-
 /// The box of the node at `pos` in the content box: a block's, else an
 /// inline leaf's (image, node view, mention) on its line.
-fn node_box(
+pub(super) fn node_box(
     tree: &Tree,
     geo: &Geometry,
     state: &EditorState,

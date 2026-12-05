@@ -872,7 +872,7 @@ test("standard utilities retain Buffer, hash, compression, and virtual path beha
   for (const [compress, decompress] of [["gzip", "gunzip"], ["deflate", "inflate"], ["deflateRaw", "inflateRaw"], ["brotliCompress", "brotliDecompress"], ["zstdCompress", "zstdDecompress"]]) {
     assert.equal(zlib[decompress + "Sync"](zlib[compress + "Sync"](bytes)).toString(), "Native Shell");
   }
-  assert.throws(() => zlib.gunzipSync(zlib.gzipSync(bytes), { maxOutputLength: 1 }), /output exceeds/);
+  assert.throws(() => zlib.gunzipSync(zlib.gzipSync(bytes), { maxOutputLength: 1 }), { name: "RangeError", message: /output exceeds/ });
   assert.equal(paths.resolve("docs", "..", "images"), "/images");
   assert.equal(url.pathToFileURL("docs/a b#c%20.txt").href, "file:///docs/a%20b%23c%2520.txt");
   assert.equal(url.fileURLToPath("file:///a%20b"), "/a%20b");
@@ -1167,6 +1167,72 @@ test("what a component's children read runs them alone, never the expression tha
   seq.set(1); seq.set(2);
   assert.equal(made, 2);
   assert.equal(runs, 6);
+  dispose(); close();
+});
+
+test("nested dynamic arrays isolate sibling memos and prevent effect-driven remount loops", { skip: !path }, async () => {
+  const { api, dom, close } = await fixture();
+  let mounts = 0, siblingRuns = 0, dispose;
+  let trigger = null;
+  let cached = null;
+  const UsageWidget = () => {
+    mounts++;
+    const obs = api.signal(null);
+    api.effect(() => {
+      if (cached !== null && mounts < 5) obs.set(cached);
+      trigger = value => { cached = value; obs.set(value); };
+    });
+    return dom.rt.cond(() => obs() !== null, () => dom.rt.text("ok:" + obs()));
+  };
+  const slots = api.signal(["other", "usage"]);
+  api.root(stop => {
+    dispose = stop;
+    const parent = dom.rt.element("view");
+    dom.rt.insert(parent, [
+      dom.rt.cond(() => false, () => dom.rt.element("view")),
+      dom.rt.cond(() => true, () => [
+        dom.rt.element("view"),
+        dom.rt.cond(() => true, () =>
+          dom.rt.each(slots, item => item() === "usage"
+            ? dom.rt.cond(() => true, () => () => dom.rt.component(UsageWidget, {}))
+            : dom.rt.element("view"), item => item),
+        ),
+        dom.rt.cond(() => false, () => dom.rt.element("view"), () => () => { siblingRuns++; return dom.rt.element("view"); }),
+      ]),
+    ]);
+  });
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  trigger("ready");
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  trigger("updated");
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  slots.set(["usage"]);
+  const mountsAfterResize = mounts;
+  trigger(null);
+  trigger("single-slot");
+  assert.equal(mounts, mountsAfterResize);
+  assert.equal(siblingRuns, 1);
+
+  // Directly nested arrays inside insert() also isolate dynamic siblings.
+  const nestedA = api.signal("a0");
+  let nestedARuns = 0, nestedBRuns = 0;
+  let disposeNested;
+  api.root(stop => {
+    disposeNested = stop;
+    dom.rt.insert(dom.rt.element("view"), [
+      [() => { nestedARuns++; return nestedA(); }, () => { nestedBRuns++; return "b"; }],
+      dom.rt.element("view"),
+    ]);
+  });
+  assert.equal(nestedARuns, 1);
+  assert.equal(nestedBRuns, 1);
+  nestedA.set("a1");
+  assert.equal(nestedARuns, 2);
+  assert.equal(nestedBRuns, 1);
+  disposeNested();
   dispose(); close();
 });
 
