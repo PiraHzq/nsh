@@ -1450,27 +1450,12 @@ enum Activation {
     Take,
 }
 
-/// Activates `app` with macOS 14's "ask" semantics, on every macOS version.
-///
-/// `-[NSApplication activate]` only exists since macOS 14; sending it on an
-/// older system panics with "method not found". The deprecated
-/// `activateIgnoringOtherApps(false)` has equivalent behaviour and exists
-/// everywhere.
-pub(crate) fn activate_ask(app: &NSApplication) {
-    if crate::system::os_version().0 >= 14 {
-        app.activate();
-    } else {
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(false);
-    }
-}
-
 impl Activation {
     /// Activates `app` as it says.
     fn apply(self, app: &NSApplication) {
         match self {
             Activation::None => {}
-            Activation::Ask => activate_ask(app),
+            Activation::Ask => app.activate(),
             // `activate()` only asks since macOS 14, and macOS turns it down
             // after a click on the app's tray icon, even one made in the
             // click's action: the window would come front with the keyboard

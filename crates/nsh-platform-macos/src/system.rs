@@ -647,7 +647,7 @@ fn preferred_language_rtl() -> bool {
 }
 
 /// The macOS version, read once.
-pub(crate) fn os_version() -> (u16, u16) {
+fn os_version() -> (u16, u16) {
     static VERSION: std::sync::OnceLock<(u16, u16)> = std::sync::OnceLock::new();
     *VERSION.get_or_init(|| {
         let v = NSProcessInfo::processInfo().operatingSystemVersion();

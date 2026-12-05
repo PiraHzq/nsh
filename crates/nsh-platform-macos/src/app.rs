@@ -868,7 +868,7 @@ define_class!(
             // A link opened while the app runs brings it forward. The host
             // stays hidden: the app's `reopen` listeners open or focus the
             // window they want.
-            crate::window::activate_ask(app);
+            app.activate();
             let surface = RUNNING.with(|running| {
                 running
                     .borrow()

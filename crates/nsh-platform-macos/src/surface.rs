@@ -100,13 +100,6 @@ const TEST_FRAME: f64 = 1.0 / 60.0;
 /// leaves the rest to input, animations and Core Animation's commit.
 const FRAME_BATCHES: std::time::Duration = std::time::Duration::from_millis(4);
 
-/// Whether this macOS predates `CADisplayLink` support (14+): the class
-/// method returns nil and the view method does not exist. Such systems
-/// drive frames from the deadline timer instead of a display link.
-fn no_display_link() -> bool {
-    crate::system::os_version().0 < 14
-}
-
 thread_local! {
     /// The surfaces of this (main) thread, by key: the sink wakes one by
     /// its key, as dispatched closures must be `Send`.
@@ -1154,7 +1147,8 @@ impl Surface {
                 // The window may have moved to another screen meanwhile.
                 self.capped_frames.set((0, 0.0));
                 self.link_rate.set(self.frame_rate());
-                self.set_frame_rate_range(&link.link, &link.root);
+                link.link
+                    .setPreferredFrameRateRange(self.frame_rate_range(&link.root));
                 link.link.setPaused(false);
             } else {
                 // What starts now may want more frames than what runs;
@@ -1171,12 +1165,6 @@ impl Surface {
     /// was: it runs, at the rate what wants frames needs on that window's
     /// screen.
     fn make_link(&self, root: NshView) {
-        // `CADisplayLink` is unavailable before macOS 14: the class method
-        // returns nil and the view method does not exist. There is no link
-        // to make; `keep_deadline` drives frames from a timer instead.
-        if no_display_link() {
-            return;
-        }
         if let Some(old) = self.link.borrow_mut().take() {
             old.link.invalidate();
         }
@@ -1191,7 +1179,7 @@ impl Surface {
         };
         self.capped_frames.set((0, 0.0));
         self.link_rate.set(self.frame_rate());
-        self.set_frame_rate_range(&link, &root);
+        link.setPreferredFrameRateRange(self.frame_rate_range(&root));
         // SAFETY: the main run loop exists while the app runs.
         unsafe {
             link.addToRunLoop_forMode(
@@ -1277,7 +1265,8 @@ impl Surface {
         };
         if changed {
             self.link_rate.set(rate);
-            self.set_frame_rate_range(&link.link, &link.root);
+            link.link
+                .setPreferredFrameRateRange(self.frame_rate_range(&link.root));
         }
     }
 
@@ -1288,15 +1277,6 @@ impl Surface {
         let max = self.screen_max(root);
         self.link_screen_max.set(max);
         frame_rate_range(self.link_rate.get(), max)
-    }
-
-    /// Asks `link` for the frame-rate range what runs needs, where the API
-    /// exists. `-setPreferredFrameRateRange:` is macOS 14+; older systems
-    /// run the link at the screen's fixed rate and have no such setting.
-    fn set_frame_rate_range(&self, link: &CADisplayLink, root: &NshView) {
-        if crate::system::os_version().0 >= 14 {
-            link.setPreferredFrameRateRange(self.frame_rate_range(root));
-        }
     }
 
     /// The highest refresh rate of the screen `root`'s window is on (the
@@ -1319,7 +1299,8 @@ impl Surface {
     /// 60 Hz on a 120 Hz one.
     fn follow_screen(&self, link: &DisplayLink) {
         if self.screen_max(&link.root) != self.link_screen_max.get() {
-            self.set_frame_rate_range(&link.link, &link.root);
+            link.link
+                .setPreferredFrameRateRange(self.frame_rate_range(&link.root));
         }
     }
 
@@ -1361,11 +1342,7 @@ impl Surface {
         // one a frame later when the link gives none, drawing too (a JS
         // frame request, a list binding its rows over frames).
         let testing = self.testing() && self.wants_frames();
-        // Without a display link (macOS 12), the timer is the only frame
-        // source: drive it at 60 Hz for all that wants frames, as a test
-        // app does, instead of only for deadlines the link would miss.
-        let timer_frames = no_display_link() && self.wants_frames();
-        let deadline = if testing || timer_frames {
+        let deadline = if testing {
             Some(now)
         } else {
             self.deadline(now)
@@ -1380,11 +1357,7 @@ impl Surface {
         }
         self.keeper.set(Some(at));
         let key = self.key;
-        let late = if testing || timer_frames {
-            TEST_FRAME
-        } else {
-            LATE
-        };
+        let late = if testing { TEST_FRAME } else { LATE };
         let scheduled = self.last_tick.get();
         let ms = keeper_wait(at, scheduled, now, late);
         after(ms, move || {
