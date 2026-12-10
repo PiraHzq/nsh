@@ -111,10 +111,14 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
                 .on_scroll(move |e: &ScrollEvent| {
                     vscroll_ed.scroll_y.set(e.offset.y);
                     vscroll_ed.viewport.set(e.size);
+                    vscroll_ed.reveal_pending();
                     // Lines scrolled into view far past the parse are guessed.
                     vscroll_ed.schedule_highlight();
                 })
-                .on_layout(move |b: &Bounds<Points>| layout_ed.viewport.set(b.size))
+                .on_layout(move |b: &Bounds<Points>| {
+                    layout_ed.viewport.set(b.size);
+                    layout_ed.reveal_pending();
+                })
                 .child(
                     view()
                         .flex_row()
@@ -476,9 +480,8 @@ fn fold_hit(
         let ed = ed.clone();
         computed(move || {
             ed.text_rev.get();
-            ed.marks_rev.get();
             let row = slot.get().1;
-            props.folding.get() && ed.st.borrow_mut().gutter_row(row).fold.is_some()
+            props.folding.get() && ed.st.borrow().row_has_fold(row)
         })
     };
     let row = move || slot.get_untracked().1;
@@ -548,7 +551,7 @@ fn gutter_row(
             ed.sel_rev.get();
             ed.marks_rev.get();
             let row = slot.get().1;
-            ed.st.borrow_mut().gutter_row(row)
+            ed.st.borrow().gutter_row(row)
         })
     };
     let row = move || slot.get_untracked().1;
@@ -732,13 +735,19 @@ fn visible_rows(ed: Ed) -> Memo<Vec<(usize, usize)>> {
     })
 }
 
+/// The rows' height read by [`rows_height`]: reads `display.rows_height()`
+/// directly so vertical sizing never triggers a `widest_row()` scan.
+pub(crate) fn rows_content_height(st: &super::state::State) -> Points {
+    st.display.rows_height()
+}
+
 /// The height of the rows' box: every row, and a screen more past the end
 /// when the text scrolls beyond its last line.
 fn rows_height(ed: &Ed) -> Points {
     ed.text_rev.get();
     let (content, lh) = {
         let st = ed.st.borrow();
-        (st.content_size().height, st.line_height())
+        (rows_content_height(&st), st.line_height())
     };
     // An editor growing with its text has no room past it.
     let grows = ed.props.min_rows.get().is_some() || ed.props.max_rows.get().is_some();
@@ -981,6 +990,7 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
                     layout.text_width.set(b.size.width);
                 }
                 layout.measure_place();
+                layout.rows_laid_out();
             })
             .child(rows)
             .child(blocks(ed.clone()))
@@ -1154,6 +1164,7 @@ fn match_rects(ed: Ed) -> impl IntoElement {
     dynamic(move || {
         ed.text_rev.get();
         ed.marks_rev.get();
+        ed.current_match_rev.get();
         ed.sel_rev.get();
         ed.composing.with(|_| ());
         let rows = ed.visible_rows();

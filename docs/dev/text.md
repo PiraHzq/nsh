@@ -7,14 +7,23 @@
   its first strong character's, as CoreText resolves a natural direction), so the beginning of the text stays in view;
   such a right-to-left line's box starts left of the content box, and `onTextLayout` reports its negative `x`),
   `fontFamily` (system or imported fonts:
-  `import Inter from "./Inter.ttf"` evaluates to the family name and registers the font before the first frame; a host can register the same files itself, `NshView.registerFont` / `NshAppView.registerFont`, and the app names the family), `fontWeight`,
+  `import Inter from "./Inter.ttf"` evaluates to the family name and registers the font before the first frame; a host can register the same files itself,
+  `NshView.registerFont` / `NshAppView.registerFont`, and the app names the family), `fontWeight` (on Apple,
+  the native UI faces selected for the nine standard weights keep their calibrated CJK fallback metrics; only intermediate weights and explicitly named variable faces receive an OpenType `wght` override),
   `fontStyle` (italic runs leave color emoji upright, in runs of their own: `AttributedText::push`, as WebKit does;
   Chrome and Android would slant them; a family without an italic face leans by CSS's oblique angle, 14°, as browsers
   and Android synthesize it: on macOS and iOS a shear in the font's matrix, which `nsh_platform_apple::core_text`'s
   `slant_fallbacks` also sets on the upright fonts CoreText falls back to, such as CJK in the system font's italic),
   `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
   `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
-  `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down). `adjustsFontSizeToFit` shrinks the fonts (down to
+  `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), and `fontSmoothing`.
+  `fontSmoothing` defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance.
+  Choose `antialiased` for grayscale antialiasing, or set `auto` explicitly to reset an inherited value.
+  The setting affects drawing only and stays out of
+  `layout_eq`. macOS turns off the context's font smoothing while drawing an `antialiased` run's glyphs. The web
+  encoder writes the run's `-webkit-font-smoothing` CSS, which affects rendering in browsers on macOS. Web inputs
+  also inherit the setting.
+  Native macOS inputs use AppKit's font rendering. `adjustsFontSizeToFit` shrinks the fonts (down to
   `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
   On iOS and macOS, a positive fixed-height box keeps its first line even when that line is taller than the box
   (Dynamic Type on iOS; on both, a box a fraction of a point shorter than the line's measured height).
@@ -23,11 +32,23 @@
   On both, the box a text measures holds its cut last line as drawn: the end of the text that `ellipsis-start` and
   `ellipsis-middle` keep (and an ellipsis, which takes the font of the text's end) grows that line when it is set in a
   larger font or holds a taller attachment, below the line above, as on a line not cut; a fixed `lineHeight` holds a
-  larger font there as on any line. A box too short for the text keeps such a line below the line above too.
+  larger font there as on any line (if either the set or shown line's font ascent exceeds `MaximumLineHeight`,
+  yielding negative clamped descent in CoreText, zero growth is reported symmetrically rather than clamping
+  one side alone or depending on a `+1 pt` frame-height margin). Even a uniform CJK run can be shorter than the ellipsis in its Latin UI
+  font. Measuring skips truncating only when both the rest of the text and the token's ascent, descent and
+  leading fit the line set in its place. The token is typeset only if needed (or if its metrics require a fallback
+  font or attachment delegate), and its construction is shared with final layout. A box too short for the text
+  keeps such a line below the line above too.
   `onTextLayout` reports the final lines (`TextEngine::lines`: range, box, ascender, descender, cap / x height); Rust
   components can subscribe with `Text::on_text_layout` (`TextGeometry`) to query `lines`, `hit_test`, `caret_rect` and
   `range_rects` directly on the engine's final layout in source UTF-16 offsets (skipping synthetic span-padding
   spacers).
+  An end ellipsis never follows whitespace on any engine: the cut line shows its text up to the last word or character
+  that fits. CoreText (macOS, iOS), DirectWrite (Windows) and the web engine's own cut already end there, and tests hold
+  them to it. Pango (Linux) and `StaticLayout` (Android) end a line wherever their measurement lands, after a space too,
+  so the Linux engine drops the whitespace glyphs before the ellipsis from the recorded runs and moves the ellipsis up
+  (the line moving on by its alignment's share of the room freed), and Android lays the line out again with an ellipsis
+  width that ends it at the word. A cut after a hyphen (`14-…`) stays as each engine draws it.
   The last line of a paragraph includes the whitespace hanging past its end in its width, unless an ellipsis
   replaces it: a caret after typed spaces (`RichEditor` puts one at the line's width) stands past them on every
   engine. A line broken inside a paragraph keeps its width within the box; a caret after its break-space stands
@@ -75,6 +96,11 @@
   aligned by baseline is asked (`layout_tree::Aligned`, from its `align-self` or its container's `align-items`), and
   only when it is laid out, not measured (Taffy's baseline pass lays its items out); a text measured by an estimate has
   none.
+- CoreText (macOS and iOS) measures a text by typesetting it in a box as wide as the constraint and reading CoreText's
+  suggested size from that frame's lines (`Prepared::frame_size`). Laying it out in a box that frame holds (as wide,
+  or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
+  instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
+  too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
 - A text engine whose lines take all that fits and whose `measure` reports the widest line's width says so
   (`TextEngine::breaks_lines_greedily`: macOS, Linux). The core then reuses a measurement for every maximum width from
   that width to the one measured (`measure_text`, `SameLines`), and measures a growing width a little ahead to cover
