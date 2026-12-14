@@ -488,9 +488,7 @@ fn details_block(rv: Rv, item: ReadSignal<BlockItem>, id: u64) -> impl IntoEleme
     let press_open = open;
     let state_open = open;
     let mark_open = open;
-    let divider_open = open;
     let content_rv = rv.clone();
-    let divider_rv = rv.clone();
     // The summary line and the content sit in views of this block's own
     // (the marker's row, then the content), so their frames do not tell
     // where the block's box starts: the card's padding and borders are
@@ -535,11 +533,6 @@ fn details_block(rv: Rv, item: ReadSignal<BlockItem>, id: u64) -> impl IntoEleme
                     crate::rich_editor::details::SUMMARY,
                 )),
         )
-        .child(dynamic(move || {
-            divider_open
-                .get()
-                .then(|| part(view(), &divider_rv, Part::DetailsDivider).into_element())
-        }))
         .child(dynamic(move || {
             open.get().then(|| {
                 details_child(content_rv.clone(), id, crate::rich_editor::details::CONTENT)

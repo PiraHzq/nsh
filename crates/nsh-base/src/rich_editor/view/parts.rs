@@ -111,10 +111,6 @@ pub struct RichEditorClasses {
     /// The end's knob, after `selectionHandle`.
     #[prop(skip_none)]
     pub selection_handle_end: Option<SharedString>,
-    /// The divider between an open `details` summary and its content
-    /// (drawn only while open).
-    #[prop(skip_none)]
-    pub details_divider: Option<SharedString>,
     /// The nodes' boxes, by type name (`paragraph`) or by type and
     /// attribute (`heading[level=2]`).
     #[prop(skip_none)]
@@ -194,9 +190,6 @@ pub struct RichEditorStyles {
     /// The end's knob.
     #[prop(skip_none)]
     pub selection_handle_end: Option<PartStyle>,
-    /// The divider between an open `details` summary and its content.
-    #[prop(skip_none)]
-    pub details_divider: Option<PartStyle>,
     /// The nodes' boxes, by type name or type and attribute.
     #[prop(skip_none)]
     pub nodes: Option<PartStyles>,
@@ -260,7 +253,6 @@ pub(crate) enum Part {
     SelectionHandle,
     SelectionHandleStart,
     SelectionHandleEnd,
-    DetailsDivider,
 }
 
 impl RichEditorClasses {
@@ -287,7 +279,6 @@ impl RichEditorClasses {
             Part::SelectionHandle => self.selection_handle.as_ref(),
             Part::SelectionHandleStart => self.selection_handle_start.as_ref(),
             Part::SelectionHandleEnd => self.selection_handle_end.as_ref(),
-            Part::DetailsDivider => self.details_divider.as_ref(),
         }
     }
 }
@@ -328,7 +319,6 @@ impl RichEditorStyles {
             Part::SelectionHandle => &self.selection_handle,
             Part::SelectionHandleStart => &self.selection_handle_start,
             Part::SelectionHandleEnd => &self.selection_handle_end,
-            Part::DetailsDivider => &self.details_divider,
         };
         style.as_ref().map(|s| &s.0)
     }

@@ -194,9 +194,6 @@ parts! {
     summary => Summary,
     /// The marker of a summary (`▸`, `▾`).
     summary_marker => SummaryMarker,
-    /// The divider between an open summary and its content (drawn only
-    /// while open; no size until the app styles it).
-    summary_divider => SummaryDivider,
     /// The footnotes after the blocks (a column).
     footnotes => Footnotes,
     /// A footnote (a row: its number, then its blocks).

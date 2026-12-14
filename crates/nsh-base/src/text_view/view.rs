@@ -2245,14 +2245,8 @@ impl Cx {
             cx.task.set(first_task);
             cx.blocks(view().flex_col().gap(px(BLOCK_GAP)), &children, &key, tail)
         };
-        let divider_view = self.clone();
         self.part(view().flex_col().gap(px(ITEM_GAP * 2.0)), Part::Details)
             .child(summary)
-            .child(when(move || shown.get(), move || {
-                divider_view
-                    .part(view(), Part::SummaryDivider)
-                    .into_element()
-            }))
             .child(when(move || shown.get(), body))
             .into_element()
     }
