@@ -509,11 +509,13 @@ impl Hosted for InputState {
             let (s, e) = model.selection();
             let (s, e) = (model.to_display(s, secure), model.to_display(e, secure));
             // iOS tints the selection with the system blue when there is
-            // no `selectionColor`.
-            let tint = config
-                .selection_color
-                .unwrap_or(Color::rgba(0x00, 0x7a, 0xff, 0xff))
-                .with_alpha(0.3);
+            // no `selectionColor`; a translucent one is drawn as written.
+            let tint = nsh_core::selection::highlight_color(
+                config
+                    .selection_color
+                    .unwrap_or(Color::rgba(0x00, 0x7a, 0xff, 0xff)),
+                nsh_core::geometry::percentage(0.3),
+            );
             for (x, y, rw, rh) in layout.rects(s, e) {
                 // An empty line of the selection still shows a sliver.
                 cx.fill_rect(
@@ -758,6 +760,20 @@ pub(crate) fn set_accessible_value(surface: &Rc<Surface>, view: &NshView, text: 
         insert(surface, view, &input, &text, false);
     }
     true
+}
+
+/// Whether the focused field lets the key of canonical shortcut `stroke`
+/// go on to its ancestors' raw key listeners and capture rules: a function
+/// key, or Tab on a single-line field, and never while composing
+/// ([`nsh_core::keyboard::input_passes_key`]).
+pub(crate) fn passes_key(
+    surface: &Surface,
+    view: &NshView,
+    stroke: Option<&nsh_core::keymap::Keystroke>,
+) -> bool {
+    let multiline = input_of(view).is_some_and(|input| input.multiline());
+    let composing = ime::marked_text_range(surface).is_some();
+    nsh_core::keyboard::input_passes_key(stroke, multiline, composing)
 }
 
 /// The field that has the keyboard focus.

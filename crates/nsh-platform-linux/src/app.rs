@@ -675,7 +675,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         );
     }
     let args: Vec<String> = if single {
-        std::env::args().collect()
+        // As `links::launch_args`: `args` panics on an argument that is not UTF-8.
+        std::env::args_os()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
     } else if links {
         crate::links::launch_args(&options.schemes, &options.file_types)
     } else {
@@ -1098,14 +1101,7 @@ fn install_shortcuts(
     // before everything, and an app may bind Ctrl+W itself (`nsh/keymap`,
     // e.g. to close a tab); this one comes last.
     crate::window::close_shortcut(window.upcast_ref());
-    let fullscreen = gtk::gio::SimpleAction::new("fullscreen", None);
-    let weak = window.downgrade();
-    fullscreen.connect_activate(move |_, _| {
-        if let Some(window) = weak.upgrade() {
-            window.set_fullscreened(!window.is_fullscreen());
-        }
-    });
-    window.add_action(&fullscreen);
+    crate::window::fullscreen_action(window.upcast_ref());
     app.set_accels_for_action("win.fullscreen", &["F11"]);
 }
 

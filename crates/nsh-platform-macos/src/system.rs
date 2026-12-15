@@ -36,6 +36,9 @@
 //! - right to left: the user's first preferred language;
 //! - reduce motion and VoiceOver: `NSWorkspace`'s accessibility settings,
 //!   live;
+//! - the accent color (`accentColor()`): `NSColor.controlAccentColor` drawn
+//!   in the light and the dark appearance, live
+//!   (`NSSystemColorsDidChangeNotification`);
 //! - whether the app is in use (`lifecycle()`): `background` while none of
 //!   it shows (hidden, or `NSApplication.occlusionState` without
 //!   `visible`: its windows minimized or covered), `active` while it is the
@@ -83,15 +86,16 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use block2::RcBlock;
+use block2::{RcBlock, StackBlock};
 use dispatch2::{
     _dispatch_source_type_memorypressure, DispatchObject, DispatchQoS, DispatchQueue,
     DispatchRetained, DispatchSource, GlobalQueueIdentifier, dispatch_function_t,
     dispatch_source_memorypressure_flags_t,
 };
 use nsh_core::{
-    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
-    ROOT_ID, geometry::px, platform::clipboard,
+    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, Haptic,
+    HapticNotification, Hsla, NodeId, PayloadValue, ROOT_ID, Rgba, element::AdaptiveColor,
+    geometry::px, platform::clipboard,
 };
 use nsh_engine::{
     ColorScheme, Edges, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
@@ -104,16 +108,19 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibilityPriorityLevel, NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearance,
-    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationDidBecomeActiveNotification, NSApplicationDidChangeOcclusionStateNotification,
+    NSAppearanceCustomization, NSAppearanceName, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSApplication, NSApplicationDidBecomeActiveNotification,
+    NSApplicationDidChangeOcclusionStateNotification,
     NSApplicationDidChangeScreenParametersNotification, NSApplicationDidHideNotification,
     NSApplicationDidResignActiveNotification, NSApplicationDidUnhideNotification,
     NSApplicationOcclusionState, NSAttributedStringAppKitDocumentFormats,
-    NSAttributedStringDocumentFormats, NSBitmapImageFileType, NSBitmapImageRep,
-    NSDocumentTypeDocumentAttribute, NSEvent, NSEventModifierFlags, NSEventType,
-    NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSModalPanelRunLoopMode,
-    NSModalResponse, NSModalResponseAbort, NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF,
-    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSScreen, NSTextField, NSView, NSWorkspace,
+    NSAttributedStringDocumentFormats, NSBitmapImageFileType, NSBitmapImageRep, NSColor,
+    NSColorSpace, NSDocumentTypeDocumentAttribute, NSEvent, NSEventModifierFlags, NSEventType,
+    NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSHapticFeedbackManager,
+    NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer,
+    NSModalPanelRunLoopMode, NSModalResponse, NSModalResponseAbort, NSPasteboard,
+    NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeRTFD, NSPasteboardTypeString,
+    NSScreen, NSSystemColorsDidChangeNotification, NSTextField, NSView, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
@@ -216,6 +223,9 @@ struct System {
     /// `NSSystemTimeZoneDidChangeNotification` so appearance, window, and
     /// lifecycle updates do not re-query Foundation/ICU.
     locale_cache: Option<(Locale, LocaleSettings, bool)>,
+    /// The accent color's shades, read once until
+    /// `NSSystemColorsDidChangeNotification` clears them.
+    accent_cache: Option<Option<AdaptiveColor>>,
 }
 
 thread_local! {
@@ -266,6 +276,9 @@ pub(crate) fn appearance_changed(surface: &Rc<Surface>) {
             .any(|w| w.as_ptr() == Rc::as_ptr(surface))
     });
     if watched {
+        if surface.appearance.get() == nsh_core::platform::Appearance::System {
+            crate::popup::set_appearance(surface, None);
+        }
         update(surface);
     }
 }
@@ -312,6 +325,10 @@ fn install(mtm: MainThreadMarker) {
         SYSTEM.with(|s| s.borrow_mut().locale_cache = None);
         system_changed();
     });
+    let colors_changed = RcBlock::new(|_: NonNull<NSNotification>| {
+        SYSTEM.with(|s| s.borrow_mut().accent_cache = None);
+        system_changed();
+    });
     // SAFETY: immutable constants; the block is called on the main queue,
     // and the observers are kept (and never removed) while the thread runs.
     let observers = unsafe {
@@ -334,6 +351,13 @@ fn install(mtm: MainThreadMarker) {
                     Some(&queue),
                     &block,
                 ),
+            // The user chose another accent color (`accentColor()`).
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(NSSystemColorsDidChangeNotification),
+                None,
+                Some(&queue),
+                &colors_changed,
+            ),
             NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
                 Some(NSCurrentLocaleDidChangeNotification),
                 None,
@@ -465,6 +489,9 @@ fn system_changed() {
 /// state: tells every surface, and trims idle caches once every live surface
 /// is in the background.
 fn lifecycle_changed() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        crate::window::activity_changed(mtm);
+    }
     let surfaces = surfaces();
     let mut background = !surfaces.is_empty();
     for surface in &surfaces {
@@ -508,20 +535,28 @@ fn trim_background(background: bool) {
 }
 
 /// Releases caches kept only to draw faster when the app is hidden or fully
-/// occluded: unleased decoded images (L4) and idle text-raster surfaces.
+/// occluded: unleased decoded images (L4), idle text-raster surfaces,
+/// cached canvas shadows and the bitmaps shader pictures are drawn into.
 fn trim_background_caches() {
-    nsh_core::image::budget().clear();
     crate::text::trim_raster_pool();
+    nsh_platform_apple::canvas_shadow::trim();
+    for surface in surfaces() {
+        crate::shader::trim(&surface.shaders);
+    }
+    // Last, so the memory it hands back (`Budget::clear`) includes what the
+    // trims above freed (as on iOS, #5117).
+    nsh_core::image::budget().clear();
 }
 
 /// Releases rebuildable caches under OS memory pressure
 /// (`DISPATCH_MEMORYPRESSURE_WARN` / `CRITICAL`): unleased decoded images
-/// (L4), encoded image bytes and cached failures (L3), and idle text-raster
-/// surfaces.
+/// (L4), encoded image bytes and cached failures (L3), idle text-raster
+/// surfaces and cached canvas shadows.
 fn trim_on_memory_pressure() {
-    nsh_core::image::budget().clear();
     nsh_core::image::loader::loader().clear();
     crate::text::trim_raster_pool();
+    nsh_platform_apple::canvas_shadow::trim();
+    nsh_core::image::budget().clear();
 }
 
 /// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` callback (runs on a utility queue).
@@ -578,6 +613,40 @@ fn cached_locale() -> (Locale, LocaleSettings, bool) {
     cached
 }
 
+/// The user's accent color, in the shade AppKit draws it in the light and
+/// in the dark appearance (cached until the system's colors change).
+fn accent_color() -> Option<AdaptiveColor> {
+    if let Some(cached) = SYSTEM.with(|s| s.borrow().accent_cache) {
+        return cached;
+    }
+    let accent = NSColor::controlAccentColor();
+    let shade = |name: &NSAppearanceName| -> Option<Hsla> {
+        let appearance = NSAppearance::appearanceNamed(name)?;
+        let shade = Cell::new(None);
+        // A dynamic color resolves in the current drawing appearance.
+        appearance.performAsCurrentDrawingAppearance(&StackBlock::new(|| {
+            shade.set(
+                accent
+                    .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+                    .map(|c| Rgba {
+                        r: c.redComponent() as f32,
+                        g: c.greenComponent() as f32,
+                        b: c.blueComponent() as f32,
+                        a: 1.0,
+                    }),
+            );
+        }));
+        shade.get().map(Hsla::from)
+    };
+    // SAFETY: immutable AppKit constants.
+    let (light, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    let accent = shade(light)
+        .zip(shade(dark))
+        .map(|(light, dark)| AdaptiveColor::new(light, dark));
+    SYSTEM.with(|s| s.borrow_mut().accent_cache = Some(accent));
+    accent
+}
+
 /// Writes the system's settings and the surface's own values into its
 /// environment, returning the resulting [`Lifecycle`].
 fn update(surface: &Surface) -> Lifecycle {
@@ -585,6 +654,7 @@ fn update(surface: &Surface) -> Lifecycle {
     let mut env: Environment = surface.environment.get();
     let (locale, settings, rtl) = cached_locale();
     env.color_scheme = color_scheme(surface);
+    env.accent_color = accent_color();
     env.locale = locale;
     env.locale_settings = settings;
     env.font_scale = 1.0;
@@ -925,6 +995,7 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
                 ]),
             );
         }
+        Command::Haptic(haptic) => perform_haptic(*haptic),
         Command::Back => crate::navigation::default_back(surface),
         Command::ExitApp => {
             // Closing calls the window delegate synchronously, which stops
@@ -951,6 +1022,20 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("macos", &other),
     }
+}
+
+/// Plays `haptic` on the trackpad. A selection is the alignment tick, a
+/// level change marks a success, and every other haptic is the generic
+/// tap. The system plays nothing without a Force Touch trackpad under the
+/// user's finger, nor when "Force Click and haptic feedback" is off.
+fn perform_haptic(haptic: Haptic) {
+    let pattern = match haptic {
+        Haptic::Selection => NSHapticFeedbackPattern::Alignment,
+        Haptic::Notification(HapticNotification::Success) => NSHapticFeedbackPattern::LevelChange,
+        _ => NSHapticFeedbackPattern::Generic,
+    };
+    NSHapticFeedbackManager::defaultPerformer()
+        .performFeedbackPattern_performanceTime(pattern, NSHapticFeedbackPerformanceTime::Now);
 }
 
 /// A batch was applied.
@@ -1031,15 +1116,17 @@ pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platfo
 }
 
 /// Gives AppKit the surface's appearance: its root view (the AppKit views
-/// it hosts, the dialogs, which take the root's), the app's own windows
-/// and, in the standalone runner, the application. The application's is
-/// what AppKit draws the UI it owns in (the dimming behind a sheet, a
-/// window it opens itself); an embedded `AppView` leaves its host app's
-/// alone. `System` clears them all: they follow the system's again.
+/// it hosts, the dialogs, which take the root's), the app's own windows,
+/// open popup panels and, in the standalone runner, the application. The
+/// application's is what AppKit draws the UI it owns in (the dimming behind
+/// a sheet, a window it opens itself); an embedded `AppView` leaves its host
+/// app's alone. `System` clears them all: they follow the host window's or
+/// the system's again.
 pub(crate) fn apply_appearance(surface: &Surface) {
     let appearance = ns_appearance(surface.appearance.get());
     surface.root.ns().setAppearance(appearance.as_deref());
     crate::window::set_appearance(surface, appearance.as_deref());
+    crate::popup::set_appearance(surface, appearance.as_deref());
     if surface.standalone.get() {
         NSApplication::sharedApplication(surface.mtm).setAppearance(appearance.as_deref());
     }
@@ -1660,16 +1747,20 @@ fn paste_item(item: &objc2_app_kit::NSPasteboardItem, paste: &mut nsh_core::Past
         // the file when this item offers a possible image fallback.
         if types.containsObject(ns_string!("com.apple.finder.node"))
             || types.containsObject(ns_string!("com.apple.finder.noderef"))
-            || !IMAGE_TYPES
-                .iter()
-                .any(|(_, kind)| types.containsObject(&NSString::from_str(kind)))
+            || !IMAGE_TYPES.iter().any(|(mime, kind)| {
+                *mime != "image/tiff" && types.containsObject(&NSString::from_str(kind))
+            })
             || nsh_core::access::file_url_path(uri).is_none_or(|path| prefer_file_url(&path))
         {
             paste.uris.push(uri.clone());
             return;
         }
     }
+    let allow_tiff = uri.is_none();
     let image = IMAGE_TYPES.iter().find_map(|(mime, kind)| {
+        if !allow_tiff && *mime == "image/tiff" {
+            return None;
+        }
         item.dataForType(&NSString::from_str(kind))
             .filter(|data| data.length() > 0)
             .map(|data| (*mime, data.to_vec()))
@@ -1895,15 +1986,17 @@ fn read_clipboard(surface: &Rc<Surface>, id: u32, has_only: bool) {
 mod tests {
     use std::cell::Cell;
 
-    use objc2::runtime::AnyObject;
-    use objc2_app_kit::NSPasteboard;
+    use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting};
     use objc2_foundation::{
-        NSData, NSDictionary, NSPropertyListFormat, NSPropertyListSerialization, NSString,
+        NSArray, NSData, NSDictionary, NSPropertyListFormat, NSPropertyListSerialization, NSString,
+        NSURL,
     };
 
     use super::{
         MemoryPressureWatcher, Shows, answered_index, has_pasted_types, next_alone,
-        on_memory_pressure, paste_item, pasted_html, sync_background_trim, trim_background_caches,
+        on_memory_pressure, paste_item, pasted, pasted_html, sync_background_trim,
+        trim_background_caches,
     };
 
     #[test]
@@ -2067,6 +2160,59 @@ mod tests {
     fn no_formatted_content() {
         let board = board("public.utf8-plain-text", b"plain");
         assert_eq!(pasted_html(&board), None);
+    }
+
+    #[test]
+    fn pasted_falls_back_to_inline_image_when_file_url_is_unreadable() {
+        let board_of = |entries: &[(&str, &[u8])]| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            board.clearContents();
+            let item = NSPasteboardItem::new();
+            for (kind, bytes) in entries {
+                let _ = item.setData_forType(&NSData::with_bytes(bytes), &NSString::from_str(kind));
+            }
+            let objects = NSArray::from_retained_slice(&[
+                ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item),
+            ]);
+            let _ = board.writeObjects(&objects);
+            board
+        };
+        let uri_of = |path: &std::path::Path| {
+            NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap()))
+                .absoluteString()
+                .unwrap()
+                .to_string()
+        };
+
+        let existing =
+            std::env::temp_dir().join(format!("nsh-paste-ok-{}.png", std::process::id()));
+        std::fs::write(&existing, b"png").unwrap();
+        let existing_uri = uri_of(&existing);
+        let missing_uri = uri_of(&std::env::temp_dir().join("nsh-paste-missing-image.png"));
+
+        let ok = pasted(&board_of(&[
+            ("public.file-url", existing_uri.as_bytes()),
+            ("public.png", b"inline"),
+        ]));
+        assert_eq!(ok.uris, vec![existing_uri]);
+        assert!(ok.files.is_empty());
+
+        let fallback = pasted(&board_of(&[
+            ("public.file-url", missing_uri.as_bytes()),
+            ("public.png", b"inline"),
+        ]));
+        assert!(fallback.uris.is_empty());
+        assert_eq!(fallback.files.len(), 1);
+        assert_eq!(fallback.files[0].data, b"inline");
+
+        let icon_only = pasted(&board_of(&[
+            ("public.file-url", missing_uri.as_bytes()),
+            ("public.tiff", b"icon"),
+        ]));
+        assert_eq!(icon_only.uris, vec![missing_uri]);
+        assert!(icon_only.files.is_empty());
+
+        let _ = std::fs::remove_file(existing);
     }
 
     #[test]

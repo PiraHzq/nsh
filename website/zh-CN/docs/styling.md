@@ -330,7 +330,7 @@ view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 仍然会透出窗口在它背后的内容。类名 `glass`、`glass-clear` 和 `glass-none` 设置 `glassEffect`（`"regular"`、
 `"clear"`、`"none"`）。面板背景保持透明或轻微半透明：不透明的填充画在玻璃之上，会把玻璃遮住。
 
-在材质后加上 `interactive`（`"regular interactive"`、`"clear interactive"`），玻璃会在 macOS 27 及更高版本上响应按压：按住时向外扩展，高光随指针移动。互动玻璃按自身形状裁剪内容，即使 `overflow` 为 `"visible"` 也如此。其他系统上与普通材质相同。Rust 中传入 `GlassEffect::Regular.interactive()`。
+在材质后加上 `interactive`（`"regular interactive"`、`"clear interactive"`），玻璃会在 iOS 26、macOS 27 及更高版本上响应按压：按住时向外扩展，高光随手指或指针移动。互动玻璃按自身形状裁剪内容，即使 `overflow` 为 `"visible"` 也如此。其他系统上与普通材质相同。Rust 中传入 `GlassEffect::Regular.interactive()`。
 
 ```tsx tabs
 <View onPress={onAction} style={{ height: 36, paddingHorizontal: 18, borderRadius: 18, backdropFilter: "blur(20px)", glassEffect: "regular interactive" }}>
@@ -549,7 +549,7 @@ view()
 | 样式键 | 类 | 作用 |
 |---|---|---|
 | `placeholderColor` | `placeholder:text-*` | `<Input>` 占位文字的颜色 |
-| `selectionColor` | `selection:bg-*` | `<Input>` 或可选中 `<Text>` 的选区高亮 |
+| `selectionColor` | `selection:bg-*` | `<Input>` 或可选中 `<Text>` 的选区高亮：不透明的颜色是着色，按系统自身高亮的不透明度绘制；半透明的颜色按原样作为高亮（`selection:bg-primary/20`） |
 | `tintColor` | `tint-*` | 重新给 `<Image>` 的不透明像素上色（模板图片、图标） |
 | `borderCurve` | | `"continuous"`：与边平滑衔接的圆角，与系统自身的圆角一致（Apple 的连续圆角） |
 | `glassEffect` | | 在 iOS 26 和 macOS 26 上于视图背后绘制 Apple 的 Liquid Glass，其他平台使用 `backdropFilter` |

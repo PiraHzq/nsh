@@ -558,6 +558,22 @@ impl<'r, 'js> HostInput for Js<'r, 'js> {
     fn node(&self) -> Option<NodeId> {
         crate::dom::node_id(self.value.ctx().as_raw().as_ptr(), self.value.as_raw())
     }
+
+    fn json(&self) -> Option<nsh_core::JsonValue> {
+        // A value JSON cannot hold throws: the prop is refused with a
+        // warning, not an uncaught exception.
+        to_json(&self.value)
+            .inspect_err(|_| {
+                let _ = crate::web::js::take_exception(self.value.ctx().as_raw().as_ptr());
+            })
+            .ok()
+    }
+
+    fn callback(&self) -> Option<std::rc::Rc<dyn nsh_core::element::CallbackHandle>> {
+        let cx = self.value.ctx().as_raw().as_ptr();
+        let v = self.value.as_raw();
+        crate::web::js::is_function(cx, v).then(|| crate::classes::new_callback(cx, v))
+    }
 }
 
 /// The op setting prop `name` to `value`: a style, a registered native
@@ -1574,6 +1590,61 @@ mod decode_bench {
             }
             eprintln!("decode 17500 calls: best {best:?}");
         });
+    }
+
+    /// `Rows` read from arrays of `{t, open, close, volume}` (a series of
+    /// candles), and of the same with a string field: the cost of a data
+    /// set a component takes, which JS replaces whole on every update.
+    /// The best of a few reads (each through a new call's host, as a prop
+    /// set reads it), and the rows, columns and fields read.
+    #[test]
+    #[ignore]
+    fn bench_rows_decode() {
+        use nsh_core::element::{JsIn, JsValue, Rows};
+        let host = crate::Host::with_options(crate::HostOptions::default()).unwrap();
+        for (name, row, sizes) in [
+            (
+                "{t, open, close, volume}",
+                "{t: i, open: i * 0.5, close: i * 0.5 + 1, volume: i * 10}",
+                &[1_000, 10_000, 100_000][..],
+            ),
+            (
+                "{t, open, close, volume, symbol}",
+                "{t: i, open: i * 0.5, close: i * 0.5 + 1, volume: i * 10, symbol: 'S' + (i % 8)}",
+                &[1_000, 10_000, 50_000][..],
+            ),
+        ] {
+            for &n in sizes {
+                host.eval_script(
+                    "rows",
+                    &format!(
+                        "globalThis.__rows = Array.from({{length: {n}}}, (_, i) => ({row})); true"
+                    ),
+                )
+                .unwrap();
+                host.with_raw(|cx| {
+                    let global = crate::web::js::global(cx);
+                    let rows = crate::web::js::get(cx, global.raw(), "__rows").unwrap();
+                    let runs = if n >= 50_000 { 10 } else { 30 };
+                    let mut best = std::time::Duration::MAX;
+                    let mut shape = (0, 0, 0);
+                    for _ in 0..runs {
+                        let call = crate::classes::host_outside_calls(cx);
+                        let t = std::time::Instant::now();
+                        let read = Rows::from_js(JsIn::new(&call, crate::classes::to_raw(rows.raw())))
+                            .unwrap();
+                        best = best.min(t.elapsed());
+                        let numbers = read.keys().count();
+                        shape = (read.len(), numbers, read.len() * numbers);
+                        std::hint::black_box(read);
+                    }
+                    let (len, columns, fields) = shape;
+                    eprintln!(
+                        "rows {name} x{n}: best {best:?} ({len} rows, {columns} number columns, {fields} numbers)"
+                    );
+                });
+            }
+        }
     }
 
     /// `n` arcs, each with an animated value of its own as its radius (a

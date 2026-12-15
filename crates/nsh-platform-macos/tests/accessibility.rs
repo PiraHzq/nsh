@@ -13,6 +13,12 @@ mod input_confirm;
 #[path = "accessibility/leaf_frames.rs"]
 mod leaf_frames;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/rich_editor.rs"]
+mod rich_editor;
+#[cfg(target_os = "macos")]
+#[path = "accessibility/sink_text.rs"]
+mod sink_text;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/table.rs"]
 mod table;
 
@@ -23,6 +29,8 @@ fn main() {
     input_confirm::run();
     actions::run();
     leaf_frames::run();
+    sink_text::run();
+    rich_editor::run();
 }
 
 #[cfg(not(target_os = "macos"))]

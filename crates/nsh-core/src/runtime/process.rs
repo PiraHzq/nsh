@@ -1,7 +1,7 @@
 //! `process`: desktop subprocesses owned by one VM, and the VM's process
-//! metadata (`platform`, `arch`, `env`, `dataDir`, `exit`). `nsh-js` makes
-//! the module's default object the global `process` and adds `nextTick`
-//! (a JS job).
+//! metadata (`platform`, `arch`, `env`, `dataDir`, `cacheDir`, `exit`).
+//! `nsh-js` makes the module's default object the global `process` and
+//! adds `nextTick` (a JS job).
 //!
 //! A child runs under a supervisor thread with a reader per pipe and a
 //! writer for stdin; they never touch the VM. Output goes through a channel
@@ -159,6 +159,13 @@ impl Process {
     #[getter]
     pub(crate) fn data_dir(sys: System) -> Option<String> {
         sys.data_dir.map(|dir| dir.to_string_lossy().into_owned())
+    }
+
+    /// The app's own cache directory, `null` when the host has none (the
+    /// web, disk caching off).
+    #[getter]
+    pub(crate) fn cache_dir() -> Option<String> {
+        crate::app_dirs::cache_dir().map(|dir| dir.to_string_lossy().into_owned())
     }
 
     /// The file the app's log lines are written to (a packaged desktop
@@ -1088,6 +1095,14 @@ mod native {
                 libc::SIGABRT => "SIGABRT",
                 libc::SIGSEGV => "SIGSEGV",
                 libc::SIGPIPE => "SIGPIPE",
+                libc::SIGILL => "SIGILL",
+                libc::SIGTRAP => "SIGTRAP",
+                libc::SIGBUS => "SIGBUS",
+                libc::SIGFPE => "SIGFPE",
+                libc::SIGUSR1 => "SIGUSR1",
+                libc::SIGUSR2 => "SIGUSR2",
+                libc::SIGALRM => "SIGALRM",
+                libc::SIGSYS => "SIGSYS",
                 _ => return format!("signal {signal}"),
             }
             .to_owned()
@@ -1132,11 +1147,11 @@ mod native {
     }
 
     #[cfg(unix)]
-    trait Pipe: std::os::fd::AsRawFd {}
+    pub(super) trait Pipe: std::os::fd::AsRawFd {}
     #[cfg(unix)]
     impl<T: std::os::fd::AsRawFd> Pipe for T {}
     #[cfg(not(unix))]
-    trait Pipe {}
+    pub(super) trait Pipe {}
     #[cfg(not(unix))]
     impl<T> Pipe for T {}
 
@@ -1156,6 +1171,30 @@ mod native {
         #[cfg(not(unix))]
         let _ = pipe;
         Ok(())
+    }
+
+    /// How long a blocked pipe waits before its thread checks `stop` again.
+    #[cfg(unix)]
+    const PIPE_WAIT: Duration = Duration::from_millis(50);
+
+    /// Waits until the non-blocking pipe can be read (or written), it closes,
+    /// or [`PIPE_WAIT`] passes. Data wakes the thread at once instead of after
+    /// a fixed sleep, so a reply reaches the VM without a polling delay.
+    pub(super) fn wait_ready(pipe: &impl Pipe, write: bool) {
+        #[cfg(unix)]
+        {
+            let mut fd = libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: if write { libc::POLLOUT } else { libc::POLLIN },
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd for a live fd the caller borrows.
+            if unsafe { libc::poll(&mut fd, 1, PIPE_WAIT.as_millis() as libc::c_int) } >= 0 {
+                return;
+            }
+        }
+        let _ = (pipe, write);
+        thread::sleep(Duration::from_millis(5));
     }
 
     fn read_pipe(
@@ -1210,7 +1249,7 @@ mod native {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
+                    wait_ready(&pipe, false);
                 }
                 Err(_) => break,
             }
@@ -1244,7 +1283,7 @@ mod native {
                     Ok(n) => remaining = &remaining[n..],
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
+                        wait_ready(&pipe, true);
                     }
                     Err(_) => return,
                 }
@@ -1746,6 +1785,7 @@ mod tests {
             "export declare const platform: string;",
             "  readonly env: Record<string, string>;",
             "  readonly dataDir: string | null;",
+            "  readonly cacheDir: string | null;",
             "  readonly logFile: string | null;",
             "} & { nextTick: typeof nextTick };",
             "  on(event: ExitEvent, handler: (result: ExitResult) => void): ChildProcess;",
@@ -1770,6 +1810,33 @@ mod tests {
         super::native::join_by(vec![done, blocked], start + Duration::from_millis(50));
         assert!(start.elapsed() < Duration::from_secs(1));
         drop(tx);
+    }
+
+    /// A pipe that has data wakes its reader at once; an empty one blocks
+    /// in the kernel until the stop check, instead of spinning (#5801).
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_reader_wakes_when_data_arrives() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let start = Instant::now();
+        super::native::wait_ready(&reader, false);
+        assert!(
+            start.elapsed() >= Duration::from_millis(30),
+            "{:?}",
+            start.elapsed()
+        );
+        let feed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            writer.write_all(b"x").unwrap();
+            writer
+        });
+        let start = Instant::now();
+        super::native::wait_ready(&reader, false);
+        let woke = start.elapsed();
+        drop(feed.join());
+        assert!(woke < Duration::from_millis(30), "{woke:?}");
     }
 
     /// An `asset:/…` command resolves to the file the host's asset

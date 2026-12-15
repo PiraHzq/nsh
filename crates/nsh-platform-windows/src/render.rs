@@ -1318,6 +1318,7 @@ fn paints_one_shape(view: &NshView, state: &ViewState) -> bool {
         && state.image.is_none()
         && state.canvas.is_none()
         && state.shader.is_none()
+        && state.gpu.is_none()
         && state.input.is_none()
         && state.scroll.is_none()
         && state.natives.is_empty()
@@ -1472,6 +1473,7 @@ pub(super) fn draw_content_inner(
             crate::decor::draw_background(cx, &state);
         }
         crate::shader::draw(cx, &state);
+        crate::gpu_view::draw(cx, &state);
     }
     let clip = state.clips();
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
@@ -1702,7 +1704,7 @@ pub(crate) fn draw_offscreen(
         unsafe {
             dc.SetTarget(target);
             dc.SetDpi(96.0 * scale, 96.0 * scale);
-            dc.SetTextRenderingParams(crate::text::rendering_params(params_hwnd).as_ref());
+            dc.SetTextRenderingParams(crate::text::rendering_params(params_hwnd, scale).as_ref());
             dc.BeginDraw();
             dc.SetTransform(&Matrix3x2::identity());
             dc.Clear(Some(&color_f(Color::TRANSPARENT)));
@@ -1902,8 +1904,10 @@ pub(crate) fn is_transient_recoverable(err: &windows::core::Error) -> bool {
 
 /// Draws what changed in `surface`, then presents it.
 pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
-    // Shader views that came into sight render for the frames after it.
+    // Shader and GPU views that came into sight render for the frames
+    // after it.
     crate::shader::reveal();
+    crate::gpu_view::reveal();
     let gfx = match gfx::get() {
         Ok(gfx) => gfx,
         Err(err) => {
@@ -2107,6 +2111,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
             if let Some(base) = surface.base.borrow().as_deref() {
                 base.backdrops_placed(&drawn.backdrops);
             }
+            surface.keep_backdrops(drawn.backdrops);
             FrameResult::Done
         }
         Err(err) if is_device_lost(&err) => {
@@ -2601,6 +2606,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
             if let Some(base) = base {
                 base.backdrops_placed(&drawn.backdrops);
             }
+            surface.keep_backdrops(drawn.backdrops);
             FrameResult::Done
         }
         Err(err) if is_device_lost(&err) => {
@@ -2646,7 +2652,7 @@ impl<'a> DrawSession<'a> {
         let opaque = unsafe {
             dc.SetTarget(target);
             dc.SetDpi(96.0 * scale, 96.0 * scale);
-            dc.SetTextRenderingParams(crate::text::rendering_params(hwnd).as_ref());
+            dc.SetTextRenderingParams(crate::text::rendering_params(hwnd, scale).as_ref());
             dc.BeginDraw();
             dc.SetTransform(&Matrix3x2::identity());
             if let Some(bg) = clear {
@@ -2710,6 +2716,9 @@ pub(crate) struct PopupFrame<'a> {
     /// Where the view's frame starts in the window, in points from its top
     /// left: the room left for what it draws outside its frame.
     pub(crate) inset: (f32, f32),
+    /// Host window currently painting this popup, if any, so device-lost
+    /// recovery feeds into that host's bounded retry schedule.
+    pub(crate) origin_hwnd: Option<windows::Win32::Foundation::HWND>,
 }
 
 /// What became of a popup's frame ([`popup_frame`]).
@@ -2720,7 +2729,10 @@ pub(crate) enum PopupDrawn {
     /// The swap chain has no room yet: it asks for `WM_NSH_PAINT` once it
     /// has, as the main window's ([`frame`]).
     Deferred,
-    /// Nothing was presented (no device, a lost one, a failed call): the
+    /// The graphics device was lost and torn down; callers should abort the
+    /// current popup pass and schedule a bounded retry.
+    DeviceLost,
+    /// Nothing was presented (no device or a non-device-lost error): the
     /// next frame tries again.
     Failed,
 }
@@ -2739,6 +2751,7 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
         size,
         scale,
         inset,
+        origin_hwnd,
     } = frame;
     let Ok(gfx) = gfx::get() else {
         return PopupDrawn::Failed;
@@ -2751,6 +2764,10 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
             Ok(s) => *swap = Some(s),
             Err(err) => {
                 log::error!("cannot create an overlay window's swap chain: {err}");
+                if is_device_lost(&err) {
+                    device_lost(surface, origin_hwnd);
+                    return PopupDrawn::DeviceLost;
+                }
                 return PopupDrawn::Failed;
             }
         }
@@ -2764,6 +2781,10 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
     if let Err(err) = chain.resize(&gfx, size) {
         log::error!("cannot resize an overlay window's swap chain: {err}");
         *swap = None;
+        if is_device_lost(&err) {
+            device_lost(surface, origin_hwnd);
+            return PopupDrawn::DeviceLost;
+        }
         return PopupDrawn::Failed;
     }
     if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
@@ -2773,23 +2794,46 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
         Ok(t) => t,
         Err(err) => {
             log::error!("cannot get an overlay window's back buffer: {err}");
+            if is_device_lost(&err) {
+                *swap = None;
+                device_lost(surface, origin_hwnd);
+                return PopupDrawn::DeviceLost;
+            }
             return PopupDrawn::Failed;
         }
     };
-    match draw_popup(surface, &gfx, &target, hwnd, view, (scale, size), inset) {
-        Ok(()) => match chain.present(None) {
-            Ok(()) => PopupDrawn::Shown,
+    match draw_popup(
+        surface,
+        &gfx,
+        &target,
+        hwnd,
+        view,
+        (scale, size),
+        inset,
+        true,
+    ) {
+        Ok(backdrops) => match chain.present(None) {
+            Ok(()) => {
+                // The system's blur under its `windows={{ backdrop }}`
+                // views, as a see-through window's ([`crate::backdrop`]).
+                base.backdrops_placed(&backdrops);
+                PopupDrawn::Shown
+            }
             Err(err) => {
                 log::warn!("present failed: {err}");
-                *swap = None;
-                device_lost(surface, None);
-                PopupDrawn::Failed
+                if is_device_lost(&err) {
+                    *swap = None;
+                    device_lost(surface, origin_hwnd);
+                    PopupDrawn::DeviceLost
+                } else {
+                    PopupDrawn::Failed
+                }
             }
         },
-        Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+        Err(err) if is_device_lost(&err) => {
             *swap = None;
-            device_lost(surface, None);
-            PopupDrawn::Failed
+            device_lost(surface, origin_hwnd);
+            PopupDrawn::DeviceLost
         }
         Err(err) => {
             log::error!("drawing an overlay's window failed: {err}");
@@ -2799,7 +2843,10 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
 }
 
 /// Draws `view` and its subtree into `target`, cleared to transparent, with
-/// its frame's top left at `inset` (points).
+/// its frame's top left at `inset` (points). With `backdrops` (the popup's
+/// own window, not a snapshot), returns where its `windows={{ backdrop }}`
+/// views went, for the system's blur under them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_popup(
     surface: &Rc<Surface>,
     gfx: &Gfx,
@@ -2808,7 +2855,8 @@ pub(crate) fn draw_popup(
     view: &NshView,
     (scale, size): (f32, (u32, u32)),
     inset: (f32, f32),
-) -> windows::core::Result<()> {
+    backdrops: bool,
+) -> windows::core::Result<Vec<Placement>> {
     let _frame = crate::decor::begin_frame();
     let (session, _) =
         DrawSession::begin(gfx, target, scale, hwnd, Some(&color_f(Color::TRANSPARENT)));
@@ -2821,15 +2869,19 @@ pub(crate) fn draw_popup(
                 size.0 as f32 / scale,
                 size.1 as f32 / scale,
             ));
+            if backdrops && crate::backdrop::supported() {
+                cx.backdrops = Some(Vec::new());
+            }
             draw_view(
                 &mut cx,
                 view,
                 Mat4::new(),
                 Mat4::new().translate(inset.0, inset.1),
             );
+            cx.backdrops.take().unwrap_or_default()
         });
     let ended = session.finish();
-    drawn.and(ended)
+    drawn.and_then(|b| ended.map(|()| b))
 }
 
 /// Draws the tree into `target` (its DPI set for `scale`), and into the
@@ -2884,7 +2936,7 @@ pub(crate) fn draw_into(
     // A see-through window (it clears to transparent) shows the system's
     // blur under its backdrop views.
     if !offscreen && background.a <= 0.0 && crate::backdrop::supported() {
-        cx.backdrops = Some(Vec::new());
+        cx.backdrops = Some(surface.take_backdrops());
     }
     let (w, h) = match window {
         Some(root) => {
@@ -3510,6 +3562,51 @@ mod tests {
         assert_eq!((at.matrix.M31, at.matrix.M32), (10.0, 20.0));
         assert_eq!(at.radii, [12.0; 4]);
         assert_eq!(at.alpha, 1.0);
+    }
+
+    /// A see-through window's frames collect their backdrops' placements in
+    /// one buffer, which the surface keeps between frames.
+    #[test]
+    fn backdrop_placements_reuse_the_buffer_of_the_frame_before() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        if !crate::backdrop::supported() {
+            return;
+        }
+        let size = (240, 140);
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (240, 140),
+                transparent: true,
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let surface = app.surface().clone();
+        surface.resized(size, 1.0);
+        let card = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(10.0, 20.0, 100.0, 50.0),
+        );
+        card.state_mut().style.windows_backdrop = Some(nsh_core::WindowsBackdrop::default());
+        let back = target(&gfx, size);
+        let first = draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        assert_eq!(first.backdrops.len(), 1);
+        let buffer = first.backdrops.as_ptr();
+        let capacity = first.backdrops.capacity();
+        surface.keep_backdrops(first.backdrops);
+        // Takes the address of a buffer that was freed instead of kept.
+        let _decoy = Vec::<crate::compose::Placement>::with_capacity(capacity);
+        let second = draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        // SAFETY: the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+        assert_eq!(second.backdrops.len(), 1);
+        assert_eq!(second.backdrops.as_ptr(), buffer);
     }
 
     /// A uniform background fill draws a rounded rectangle and makes no
@@ -5705,7 +5802,7 @@ mod tests {
     }
 
     fn cleartype_enabled_on_host() -> bool {
-        crate::text::rendering_params(Default::default())
+        crate::text::rendering_params(Default::default(), 1.0)
             // SAFETY: COM call on live rendering params.
             .is_some_and(|p| unsafe {
                 use windows::Win32::Graphics::DirectWrite::{
@@ -6466,6 +6563,54 @@ mod tests {
         assert_eq!(motion_cache_bytes_for_test(), 0);
         crate::text_input::removed(&surface, &pane);
         clear_motion_caches();
+    }
+
+    /// A field's `selectionColor` fills its selection as the other
+    /// platforms draw it: `#2563eb33` is 20% of that blue over the white
+    /// behind the field (`#d3e0fb`), not the blue made opaque.
+    #[test]
+    fn an_input_selection_is_its_color_over_the_backdrop() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (240, 60);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        let field = view(
+            Some(&surface.root),
+            2,
+            ViewKind::Input,
+            rect(10.0, 10.0, 200.0, 30.0),
+        );
+        crate::text_input::create(&surface, &field);
+        let mut cfg = nsh_core::InputConfig::default();
+        cfg.style.color = Color::rgba(20, 20, 20, 255);
+        cfg.selection_color = Some(Color(0x2563_eb33));
+        cfg.editable = true;
+        crate::text_input::config(&surface, &field, &cfg);
+        crate::text_input::value(&field, "WWWWWWWW", 1);
+        crate::text_input::focus(&field);
+        crate::text_input::window_focus(&surface, true);
+        crate::text_input::set_selection(&field, 0, 8);
+        let back = opaque_target(&gfx, size);
+        // The first pass lays the text out.
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        let pixels = read_opaque(&gfx, &back, size);
+        let count = |[r, g, b]: [u8; 3]| {
+            pixels
+                .chunks(4)
+                .filter(|p| p[2].abs_diff(r) <= 2 && p[1].abs_diff(g) <= 2 && p[0].abs_diff(b) <= 2)
+                .count()
+        };
+        let highlight = count([0xd3, 0xe0, 0xfb]);
+        assert!(
+            highlight > 100,
+            "the selection's 20% blue: {highlight} pixels"
+        );
+        assert_eq!(count([0x25, 0x63, 0xeb]), 0, "the blue made opaque");
+        crate::text_input::removed(&surface, &field);
     }
 
     #[test]
