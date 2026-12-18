@@ -569,10 +569,35 @@ final class Decor extends Drawable {
 
     /** `backdrop-filter: blur()` (API 31+), drawn under the background. */
     Backdrop backdrop;
+    /** `glassEffect` (API 33+): the backdrop drawn through the glass material, or null. */
+    Glass glass;
 
-    /** Blurs what is behind `view` by `px` (0: no longer). */
-    void setBackdrop(android.view.View view, float px) {
+    /**
+     * What `view` draws behind it from `fx`: on API 33 and later the glass
+     * material, which blurs by its own deviation in place of
+     * `backdropFilter`'s blur (as on iOS); else `backdropFilter`'s blur.
+     */
+    void setBackdrop(android.view.View view, Effects fx, float density) {
         if (android.os.Build.VERSION.SDK_INT < 31) return;
+        boolean glassy = fx.glass != 0 && android.os.Build.VERSION.SDK_INT >= 33;
+        if (glassy) {
+            if (glass == null) glass = new Glass(view);
+            glass.set(fx.glass, fx.hasGlassTint ? fx.glassTint : 0, fx.glassInteractive, density);
+        } else if (glass != null) {
+            glass.release();
+            glass = null;
+            invalidateSelf();
+        }
+        setBlur(view, glassy ? Glass.blurRadius(fx.glass, density) : fx.backdrop.blur);
+    }
+
+    /** Whether the glass reacts to presses (`interactive`): the view clips its content to its shape. */
+    boolean pressesGlass() {
+        return glass != null && glass.interactive();
+    }
+
+    /** Blurs what is behind `view` by `px` (0: no longer), without glass. */
+    void setBlur(android.view.View view, float px) {
         if (px <= 0) {
             if (backdrop != null) {
                 backdrop.release();
@@ -585,9 +610,12 @@ final class Decor extends Drawable {
         backdrop.setBlur(px);
     }
 
-    /** Whether this draws a blurred backdrop and nothing else. */
+    /**
+     * Whether this draws a plain blurred backdrop and nothing else. Glass is
+     * not: its body and rim differ from the blur behind it.
+     */
     boolean onlyBackdrop() {
-        if (backdrop == null || Color.alpha(fill) > 0 || gradients.length > 0 || hasBorder()) return false;
+        if (backdrop == null || glass != null || Color.alpha(fill) > 0 || gradients.length > 0 || hasBorder()) return false;
         if (outlineWidth > 0 && Color.alpha(outlineColor) > 0) return false;
         for (int color : boxShadowColors) {
             if (Color.alpha(color) > 0) return false;
@@ -633,7 +661,8 @@ final class Decor extends Drawable {
             canvas.save();
             if (rounded()) canvas.clipPath(shape(b, 0, path()));
             else canvas.clipRect(b);
-            backdrop.draw(canvas);
+            if (glass != null) glass.draw(canvas, backdrop.node, b, fit(b));
+            else backdrop.draw(canvas);
             canvas.restore();
         }
         if (Color.alpha(fill) > 0) {
@@ -1233,6 +1262,23 @@ final class Decor extends Drawable {
             p.setStrokeCap(Paint.Cap.BUTT);
             return;
         }
+        // Square solid sides of one color are bands along the edges: filled as
+        // rectangles, which Skia draws as such. The ring below is a path it
+        // triangulates again on every frame: a list's rows with a bottom
+        // border (a separator) cost one each.
+        if (!rounded() && borderStyle == 0 && bandsFit(b)) {
+            int color = 0;
+            for (int i = 0; i < 4; i++) if (borderWidths[i] > 0) color = borderColors[i];
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(color);
+            float t = borderWidths[0], r = borderWidths[1], bo = borderWidths[2], l = borderWidths[3];
+            // Opaque bands overlap at the corners, so no antialiased seam shows where they meet.
+            if (t > 0) canvas.drawRect(b.left, b.top, b.right, b.top + t, p);
+            if (bo > 0) canvas.drawRect(b.left, b.bottom - bo, b.right, b.bottom, p);
+            if (l > 0) canvas.drawRect(b.left, b.top, b.left + l, b.bottom, p);
+            if (r > 0) canvas.drawRect(b.right - r, b.top, b.right, b.bottom, p);
+            return;
+        }
         // Sides differ: fill the ring between the outer and inner edges, each
         // color within its sides' parts of the box.
         float width = borderWidths[0];
@@ -1287,6 +1333,23 @@ final class Decor extends Drawable {
             }
             if (clip != null) canvas.restore();
         }
+    }
+
+    /**
+     * Whether the sides with a width all have one color and fit in {@code b} without meeting: their bands
+     * then cover the ring exactly, with no join between colors to cut diagonally. Bands of a translucent
+     * color would show where they overlap, so it takes one side.
+     */
+    private boolean bandsFit(Rect b) {
+        int color = 0, sides = 0;
+        for (int i = 0; i < 4; i++) {
+            if (borderWidths[i] <= 0) continue;
+            if (sides > 0 && borderColors[i] != color) return false;
+            color = borderColors[i];
+            sides++;
+        }
+        if (sides == 0 || sides > 1 && Color.alpha(color) != 255) return false;
+        return borderWidths[0] + borderWidths[2] <= b.height() && borderWidths[1] + borderWidths[3] <= b.width();
     }
 
     private float[] partIn;

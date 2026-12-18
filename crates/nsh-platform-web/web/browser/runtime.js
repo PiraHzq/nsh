@@ -86,7 +86,9 @@ export function createBrowserHost(player) {
         typeof value === "function" && name !== "nsh_browser_trace"
           ? (...args) => {
             const app = current;
-            return app?.values ? app.values.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value(...args);
+            return app?.values
+              ? app.values.boundary(() => value(...args), () => wasm.nsh_browser_trace(), name !== "nsh_browser_read" && name !== "nsh_browser_write")
+              : value(...args);
           } : value,
       ]));
     },
@@ -250,6 +252,7 @@ export function createBrowserHost(player) {
           createHost, createStandard, createResource, createLists, configureAPIs, createHot } = scope;
         values = new Values();
         values.trace = () => player.wasm.nsh_browser_trace();
+        values.attachReactive(player.wasm, values.trace);
         values.report = report;
         current.values = values;
         current.imports = values.imports(() => player.wasm.memory);
@@ -317,7 +320,10 @@ export function createBrowserHost(player) {
         const nsh = modules.exports.get("nsh") ?? {};
         const canvas = createCanvas(call, reactive, dom, active, requestPump, (op, receiver, args) => modules.request(op, receiver, args));
         Object.assign(nsh, animation.api, canvas, { PanResponder: gestures.PanResponder });
-        Object.assign(nsh, reactive, env.api, { List: lists.render, mount: dom.mount, resource: createResource(call, reactive, active, requestPump), keymap: createKeymap(call, reactive, dom, env.api.platform, requestPump, hot) });
+        const resource = createResource(call, reactive, active, requestPump);
+        // An `async` function makes a resource (`computed(async fn)`), as in nsh-js.
+        const computed = (fn, options) => typeof fn === "function" && fn[Symbol.toStringTag] === "AsyncFunction" ? resource.tracked(fn, options) : reactive.computed(fn, options);
+        Object.assign(nsh, reactive, env.api, { computed, List: lists.render, mount: dom.mount, resource, keymap: createKeymap(call, reactive, dom, env.api.platform, requestPump, hot) });
         host = createHost(call, reactive, dom, env, active, nsh.host);
         nsh.host = host.host;
         configureAPIs(nsh, modules, dom, active, env, {

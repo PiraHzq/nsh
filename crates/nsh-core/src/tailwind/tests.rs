@@ -2194,7 +2194,56 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
             .font_family,
         Some(FontFamily::new("Fira Code"))
     );
+    assert_eq!(
+        styled_in(&theme, "font-['Fira_Code']").text.font_family,
+        Some(FontFamily::new("Fira Code"))
+    );
     assert_ne!(parse(&theme, "font-sans").deps() & deps::THEME, 0);
+
+    // Fallback stacks with quotes, commas inside quotes, and underscores stay intact.
+    let mut stacks = crate::element::Tokens::default();
+    stacks.set_font(
+        crate::element::FONT_SANS,
+        "\"Inter\", \"Noto Sans SC\", sans-serif",
+    );
+    stacks.set_font(
+        crate::element::FONT_MONO,
+        "'JetBrains Mono', Menlo, monospace",
+    );
+    stacks.set_font("font-display", "'ACME, Inc', My_Font, serif");
+    theme.set_tokens(&stacks);
+    assert_eq!(
+        styled_in(&theme, "font-sans").text.font_family,
+        Some(FontFamily::new("\"Inter\", \"Noto Sans SC\", sans-serif"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-mono").text.font_family,
+        Some(FontFamily::new("'JetBrains Mono', Menlo, monospace"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-(family-name:--font-mono)")
+            .text
+            .font_family,
+        Some(FontFamily::new("'JetBrains Mono', Menlo, monospace"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-display").text.font_family,
+        Some(FontFamily::new("'ACME, Inc', My_Font, serif"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-(family-name:--font-display)")
+            .text
+            .font_family,
+        Some(FontFamily::new("'ACME, Inc', My_Font, serif"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-['ACME,_Inc']").text.font_family,
+        Some(FontFamily::new("'ACME, Inc'"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-['serif']").text.font_family,
+        Some(FontFamily::new("'serif'"))
+    );
 }
 
 /// `rounded-<step>` and `text-<step>` read the numbers `radius-<step>` and
@@ -3450,4 +3499,61 @@ fn container_queries_compare_the_container_width() {
     // A named query reads its own container.
     assert_eq!(resolve("p-2 @[50px]/side:p-4", None), p(16.0));
     assert_eq!(resolve("p-2 @[150px]/side:p-4", Some(1000.0)), p(8.0));
+}
+
+#[test]
+fn non_positive_aspect_ratios_are_rejected() {
+    let theme = Theme::from_json(r#"{"aspect": {"zero": 0, "neg": -1, "photo": 1.5}}"#).unwrap();
+    for invalid in [
+        "aspect-0/1",
+        "aspect-1/0",
+        "aspect-[0]",
+        "aspect-[0/1]",
+        "aspect-[0.0]",
+        "aspect-[1e-50]",
+        "aspect-[10000000000000000000000000000000000000000/1]",
+        "aspect-zero",
+        "aspect-neg",
+    ] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            &[invalid.into()],
+            "{invalid} should be rejected as unknown"
+        );
+    }
+
+    assert_eq!(
+        styled_in(&theme, "aspect-16/9").layout.aspect_ratio,
+        Some(16.0 / 9.0)
+    );
+    assert_eq!(
+        styled_in(&theme, "aspect-[1.5]").layout.aspect_ratio,
+        Some(1.5)
+    );
+    assert_eq!(
+        styled_in(&theme, "aspect-photo").layout.aspect_ratio,
+        Some(1.5)
+    );
+    assert_eq!(styled_in(&theme, "aspect-auto").layout.aspect_ratio, None);
+    // An invalid ratio must be reported unknown and must not overwrite an earlier valid one.
+    let list = parse(&theme, "aspect-video aspect-0/1");
+    assert_eq!(list.unknown(), &["aspect-0/1".into()]);
+    let group = |_: &str| 0;
+    let mut style = Style::default();
+    let context = Context {
+        env: ClassEnvironment::default(),
+        window: crate::geometry::size_pt(390.0, 844.0),
+        rtl: false,
+        states: 0,
+        position: 0,
+        group: &group,
+    };
+    list.apply(
+        &context,
+        &theme,
+        &mut style,
+        &mut ClassProps::default(),
+        |_| {},
+    );
+    assert_eq!(style.layout.aspect_ratio, Some(16.0 / 9.0));
 }

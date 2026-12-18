@@ -54,12 +54,16 @@ fn char_starts(text: &str, want: &TextMatch) -> Vec<u32> {
 const FIRST_CANVAS_NODE: NodeId = NodeId::MAX;
 
 /// Whether view `v` shows a text `want` matches: its own, or an input's
-/// (what it holds, or while empty its placeholder).
+/// (what it holds, or while empty its placeholder). An input whose text
+/// color is transparent shows none of what it holds: a component's
+/// invisible keyboard input (a `RichEditor`'s, an `OtpInput`'s) holds the
+/// keyboard's recent text while the component draws its content itself.
 fn shows_text(v: &View, want: &TextMatch) -> bool {
     v.text.as_deref().is_some_and(|t| want.matches(t))
         || v.span.as_ref().is_some_and(|s| want.matches(&s.text))
         || v.input.as_ref().is_some_and(|i| {
-            want.matches(&i.text) || (i.text.is_empty() && want.matches(&i.config.placeholder))
+            (!i.config.style.color.is_transparent() && want.matches(&i.text))
+                || (i.text.is_empty() && want.matches(&i.config.placeholder))
         })
 }
 
@@ -214,7 +218,7 @@ pub struct Screen {
     /// The screen colors asked for (`pick_screen_color`), to answer.
     screen_colors: Vec<u32>,
     /// The requests on local paths that reached the platform
-    /// (`pick_paths`, `open_path`, ...), in order.
+    /// (`FileDialog`, `open_path`, ...), in order.
     file_requests: Vec<nsh_core::file_dialog::FileRequest>,
     /// Those to answer.
     file_answers: Vec<(u32, nsh_core::file_dialog::FileRequest)>,
@@ -380,6 +384,10 @@ struct View {
     /// A selectable view (a `View` with `selectable`): its texts share
     /// one selection.
     selectable_view: bool,
+    /// A text that continues the text before it (`continuesText`: a
+    /// soft-wrapped line's later parts): a copy joins them with nothing
+    /// between.
+    continues_text: bool,
     /// The interaction states it tracks (`TrackStates`: pressed, hovered).
     tracked: u16,
     /// The interaction states it is in (of those it tracks).
@@ -669,9 +677,56 @@ pub(crate) struct Input {
     /// Whether it was configured: only its first configuration asks for
     /// the focus.
     configured: bool,
-    /// Its whole text is selected (`selectTextOnFocus` focused it): the
-    /// next edit replaces it. Otherwise the caret is at the end.
-    pub(crate) selected_all: bool,
+    /// What is selected in its text, as a byte range (empty: a caret),
+    /// from Select All, `selectTextOnFocus` or the app's `setSelection`:
+    /// the next edit replaces it. `None`: the caret is at the end.
+    pub(crate) selection: Option<std::ops::Range<usize>>,
+}
+
+impl Input {
+    /// Selects its whole text.
+    pub(crate) fn select_all(&mut self) {
+        self.selection = Some(0..self.text.len());
+    }
+
+    /// Selects UTF-16 offsets `start..end` of its text, as the platforms'
+    /// fields take `setSelection` (reversed ends are put in order, past the
+    /// end clamps to it).
+    pub(crate) fn select_utf16(&mut self, start: u32, end: u32) {
+        let (start, end) = (start.min(end), start.max(end));
+        let byte = |at: u32| {
+            let mut units = 0u32;
+            for (i, c) in self.text.char_indices() {
+                if units >= at {
+                    return i;
+                }
+                units += c.len_utf16() as u32;
+            }
+            self.text.len()
+        };
+        self.selection = Some(byte(start)..byte(end));
+    }
+
+    /// The range the next edit replaces: the selection, or the caret at
+    /// the end.
+    pub(crate) fn edit_range(&self) -> std::ops::Range<usize> {
+        self.selection
+            .clone()
+            .filter(|r| r.end <= self.text.len())
+            .unwrap_or(self.text.len()..self.text.len())
+    }
+
+    /// Replaces `range` of its text with `with`, leaving the caret after it.
+    pub(crate) fn replace(&mut self, range: std::ops::Range<usize>, with: &str) {
+        self.text.replace_range(range.clone(), with);
+        let caret = range.start + with.len();
+        self.selection = (caret < self.text.len()).then_some(caret..caret);
+    }
+
+    /// The caret (or the selection's end) in UTF-16 units.
+    pub(crate) fn caret_utf16(&self) -> usize {
+        self.text[..self.edit_range().end].encode_utf16().count()
+    }
 }
 
 /// Where a scroll view is, as its platform view keeps it.
@@ -887,6 +942,7 @@ impl Screen {
                 view.described_by = props.accessibility.described_by;
                 view.long_press_delay = props.long_press_delay;
                 view.selectable_view = props.selectable_view;
+                view.continues_text = props.continues_text;
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
                 view.screen_order = props.screen_order;
@@ -952,7 +1008,7 @@ impl Screen {
                 {
                     // A new value puts the caret at its end.
                     if input.text != *text {
-                        input.selected_all = false;
+                        input.selection = None;
                     }
                     input.text = text.clone();
                     input.valued_while_composing |= input.composition.is_some();
@@ -2343,7 +2399,7 @@ impl Screen {
     }
 
     /// The requests on local paths that reached the platform, in order
-    /// (`pick_paths`, `pick_save_path`, `open_path`, `reveal_path`,
+    /// (`FileDialog`, `open_path`, `reveal_path`,
     /// `move_to_trash`; only once the environment has
     /// [`nsh_core::platform::Environment::file_requests`]).
     pub fn file_requests(&self) -> &[nsh_core::file_dialog::FileRequest] {
@@ -2642,6 +2698,12 @@ impl Screen {
             at = view.parent;
         }
         false
+    }
+
+    /// Whether the text view `id` continues the text before it
+    /// (`continuesText`).
+    pub(crate) fn continues_text(&self, id: NodeId) -> bool {
+        self.nodes.get(&id).is_some_and(|v| v.continues_text)
     }
 
     /// The texts of selectable view `area` that take part in its selection,
@@ -3753,6 +3815,29 @@ impl Screen {
         targets
     }
 
+    /// Whether a desktop or web host shows its own native context menu on `id`
+    /// (an input field or a selectable view) instead of emitting `onAuxClick`.
+    pub(crate) fn native_context_menu_consumes(&self, id: NodeId) -> bool {
+        self.up_to(id, |v| v.input.is_some() || v.selectable_view)
+            .is_some()
+    }
+
+    /// The views that hear a non-primary mouse click on `id`: it and every
+    /// enabled view around it listening to `onAuxClick`, inside out.
+    pub(crate) fn aux_click_targets(&self, mut id: NodeId) -> Vec<NodeId> {
+        let mut targets = Vec::new();
+        while let Some(view) = self.nodes.get(&id) {
+            if view.events.contains(EventKind::AuxClick) {
+                targets.push(id);
+            }
+            let Some(parent) = view.parent else {
+                break;
+            };
+            id = parent;
+        }
+        targets
+    }
+
     /// The app's keyboard shortcuts (`nsh/keymap`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn keymap(&self) -> Option<&nsh_core::keymap::Keymap> {
@@ -4356,6 +4441,90 @@ pub(crate) fn protocol_layout(l: ViewLayout) -> nsh_dev::protocol::ViewLayout {
     out.hidden = l.hidden;
     out.clipped = l.clipped;
     out
+}
+
+/// A [`ViewKind`] as `app.layoutTree` and the test protocol name it.
+#[cfg(any(feature = "agent", feature = "js"))]
+pub(crate) fn view_kind_name(kind: ViewKind) -> &'static str {
+    match kind {
+        ViewKind::View => "view",
+        ViewKind::Text => "text",
+        ViewKind::Image => "image",
+        ViewKind::Scroll => "scroll",
+        ViewKind::Input => "input",
+        ViewKind::Stack => "stack",
+        ViewKind::Screen => "screen",
+        ViewKind::Modal => "modal",
+        ViewKind::HeaderItem => "headerItem",
+        ViewKind::InputAccessory => "inputAccessory",
+        ViewKind::Canvas => "canvas",
+        ViewKind::WebView => "webView",
+        ViewKind::Native => "native",
+        ViewKind::Video => "video",
+    }
+}
+
+/// Parses a [`ViewKind`] name from the test protocol.
+#[cfg(feature = "js")]
+fn view_kind_from_name(name: &str) -> Result<ViewKind, String> {
+    match name {
+        "view" => Ok(ViewKind::View),
+        "text" => Ok(ViewKind::Text),
+        "image" => Ok(ViewKind::Image),
+        "scroll" => Ok(ViewKind::Scroll),
+        "input" => Ok(ViewKind::Input),
+        "stack" => Ok(ViewKind::Stack),
+        "screen" => Ok(ViewKind::Screen),
+        "modal" => Ok(ViewKind::Modal),
+        "headerItem" => Ok(ViewKind::HeaderItem),
+        "inputAccessory" => Ok(ViewKind::InputAccessory),
+        "canvas" => Ok(ViewKind::Canvas),
+        "webView" => Ok(ViewKind::WebView),
+        "native" => Ok(ViewKind::Native),
+        "video" => Ok(ViewKind::Video),
+        other => Err(format!("unknown view kind {other:?}")),
+    }
+}
+
+/// A [`LayoutNode`] as the test protocol carries it.
+#[cfg(feature = "agent")]
+pub(crate) fn protocol_layout_node(n: LayoutNode) -> nsh_dev::protocol::LayoutNode {
+    let mut out = nsh_dev::protocol::LayoutNode::default();
+    out.id = n.id;
+    out.kind = view_kind_name(n.kind).to_owned();
+    out.test_id = n.test_id.as_deref().map(str::to_owned);
+    out.parent = n.parent;
+    out.x = n.bounds.origin.x.0;
+    out.y = n.bounds.origin.y.0;
+    out.width = n.bounds.size.width.0;
+    out.height = n.bounds.size.height.0;
+    out.hidden = n.hidden;
+    out.clips = n.clips;
+    out.scroll = n.scroll.is_some();
+    out
+}
+
+/// Restores a [`LayoutNode`] from the test protocol.
+#[cfg(feature = "js")]
+pub(crate) fn from_protocol_layout_node(
+    n: nsh_dev::protocol::LayoutNode,
+) -> Result<LayoutNode, String> {
+    let kind = view_kind_from_name(&n.kind)?;
+    Ok(LayoutNode {
+        id: n.id,
+        kind,
+        test_id: n.test_id.map(Arc::from),
+        parent: n.parent,
+        bounds: Bounds::new(
+            Point::new(Points(n.x), Points(n.y)),
+            Size::new(Points(n.width), Points(n.height)),
+        ),
+        hidden: n.hidden,
+        clips: n.clips,
+        corners: [Points::ZERO; 4],
+        scroll: n.scroll.then(LayoutScroll::default),
+        text: None,
+    })
 }
 
 /// An [`AccessibilityNode`] as the test protocol carries it.
@@ -5009,6 +5178,36 @@ mod tests {
     }
 
     #[test]
+    fn text_matches_what_an_input_holds_only_while_it_draws_it() {
+        let mut screen = Screen::default();
+        // A field, and a component's invisible keyboard input (a
+        // `RichEditor`'s) that holds the same recent typing.
+        let mut sink = nsh_core::InputConfig::default();
+        sink.style.color = nsh_core::Color(0);
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Input),
+            frame(2, 0.0, 0.0, 60.0, 20.0),
+            MountItem::Input {
+                id: 2,
+                config: Box::default(),
+            },
+            insert(1, 2),
+            create(3, ViewKind::Input),
+            frame(3, 0.0, 30.0, 1.0, 16.0),
+            MountItem::Input {
+                id: 3,
+                config: Box::new(sink),
+            },
+            insert(1, 3),
+        ]));
+        for id in [2, 3] {
+            screen.input_mut(id).unwrap().text = "Last line".into();
+        }
+        assert_eq!(screen.count("text:Last line"), Ok(1));
+        assert_eq!(screen.id("text:Last line"), Ok(2));
+    }
+
+    #[test]
     fn an_input_caret_follows_its_text_as_the_approximate_engine_lays_it_out() {
         let mut screen = Screen::default();
         let mut config = nsh_core::InputConfig::default();
@@ -5177,6 +5376,56 @@ mod tests {
         // Popped: the screen under it is the one laid out.
         screen.apply(&batch(vec![MountItem::Remove { id: 8 }]));
         assert_eq!(ids(&screen), [2, 4, 6]);
+    }
+
+    #[cfg(all(feature = "agent", feature = "js"))]
+    #[test]
+    fn protocol_layout_node_round_trips_every_view_kind() {
+        let all_kinds = [
+            ViewKind::View,
+            ViewKind::Text,
+            ViewKind::Image,
+            ViewKind::Scroll,
+            ViewKind::Input,
+            ViewKind::Stack,
+            ViewKind::Screen,
+            ViewKind::Modal,
+            ViewKind::HeaderItem,
+            ViewKind::InputAccessory,
+            ViewKind::Canvas,
+            ViewKind::WebView,
+            ViewKind::Native,
+            ViewKind::Video,
+        ];
+        for (i, kind) in all_kinds.into_iter().enumerate() {
+            let node = LayoutNode {
+                id: i as NodeId + 2,
+                kind,
+                test_id: Some(Arc::from(format!("n-{i}"))),
+                parent: ROOT,
+                bounds: Bounds::new(
+                    Point::new(Points(1.5), Points(-2.25)),
+                    Size::new(Points(100.5), Points(40.25)),
+                ),
+                hidden: i % 2 == 0,
+                clips: i % 3 == 0,
+                scroll: (kind == ViewKind::Scroll).then(LayoutScroll::default),
+                ..LayoutNode::default()
+            };
+            let wire = protocol_layout_node(node.clone());
+            let back = from_protocol_layout_node(wire).unwrap();
+            assert_eq!(back.id, node.id);
+            assert_eq!(back.kind, node.kind);
+            assert_eq!(back.test_id, node.test_id);
+            assert_eq!(back.parent, node.parent);
+            assert_eq!(back.bounds, node.bounds);
+            assert_eq!(back.hidden, node.hidden);
+            assert_eq!(back.clips, node.clips);
+            assert_eq!(back.scroll.is_some(), node.scroll.is_some());
+        }
+        let mut unknown = nsh_dev::protocol::LayoutNode::default();
+        unknown.kind = "mystery".into();
+        assert!(from_protocol_layout_node(unknown).is_err());
     }
 
     fn input_config(id: NodeId, auto_focus: bool) -> MountItem {
