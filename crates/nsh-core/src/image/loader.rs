@@ -144,6 +144,17 @@ impl AssetBase {
         dirs.iter()
             .any(|dir| crate::access::canonicalize(dir).is_ok_and(|dir| file.starts_with(dir)))
     }
+
+    /// Resolves an `asset:/…` URI to an existing file on disk inside one of
+    /// this base's directories (links resolved, query/fragment stripped).
+    /// Returns `None` for non-`asset:/` URIs, HTTP bases, paths escaping the
+    /// base directories, or missing / non-file entries.
+    #[doc(hidden)]
+    pub fn asset_file(&self, uri: &str) -> Option<PathBuf> {
+        let path = uri.strip_prefix("asset:/")?.trim_start_matches('/');
+        let file = self.file(file_path(path))?;
+        (self.confines(&file) && file.is_file()).then_some(file)
+    }
 }
 
 /// Reads an `asset:/…` URI (the engine's [`Context::read_asset`]): blocking.
@@ -378,7 +389,10 @@ pub fn resolve(uri: &str, base: Option<&AssetBase>) -> Option<Location> {
                 let sep = if base.ends_with('/') { "" } else { "/" };
                 Some(Location::Url(format!("{base}{sep}{path}")))
             }
-            dirs => dirs.file(path).map(Location::File),
+            // A file has no query or fragment: those a URL may carry (`?v=…`
+            // telling versions apart) name the same file, as they do over
+            // HTTP.
+            dirs => dirs.file(file_path(path)).map(Location::File),
         };
     }
     if uri.starts_with("http://") || uri.starts_with("https://") {
@@ -392,6 +406,12 @@ pub fn resolve(uri: &str, base: Option<&AssetBase>) -> Option<Location> {
     }
     let path = std::path::Path::new(uri);
     path.is_absolute().then(|| Location::File(path.into()))
+}
+
+/// The path of an `asset:/` URI's file: the URI's path up to its query or
+/// fragment.
+fn file_path(path: &str) -> &str {
+    path.split(['?', '#']).next().unwrap_or(path)
 }
 
 pub use super::density;

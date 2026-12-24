@@ -65,8 +65,8 @@ wgpu and browsers' WebGPU share:
 The module is parsed twice: without the entry points first, so an error is reported in the app's source rather than
 in what calls `shade`, then with them. Errors (`ShaderError`) carry the 1-based line and column in the app's source
 (0 when the error has no place in it); the validator's innermost span inside the source is the one reported.
-`Shader::animated` is whether any function reads `nsh.time` (an `AccessIndex` of member 1 on the `nsh` global): only
-those draw every frame.
+`Shader::animated` is whether any function reads `nsh.time` (an `AccessIndex` of member 1 on the `nsh` global).
+Those shaders draw every display frame by default.
 
 Each frame is at most `nsh_engine::shader::MAX_SIDE` (4096) pixels a side; larger views render at a lower scale.
 A `Shader`'s `renderScale` (`ShaderRenderScale`, the layer's `render_scale`, 0 to 1) multiplies the scale the same
@@ -79,8 +79,9 @@ program that never ends is stopped by the operating system's GPU watchdog (the b
 
 `Tag::Shader` is a `Kind::Shader` node whose native view is a plain view (`ViewKind::View`), so it takes every view
 prop and has children. Its own props (`ops.rs`): `ShaderSource` (`source`), `Shader` (a compiled program, Rust's),
-`Uniforms` (`uniforms`, `ShaderUniforms`: names and `UniformValue`s) and `ShaderPaused` (`paused`, shared with
-videos' `paused`). `Core::set_shader_prop` keeps them in the node's `ShaderNode`.
+`Uniforms` (`uniforms`, `ShaderUniforms`: names and `UniformValue`s), `ShaderPaused` (`paused`, shared with
+videos' `paused`), and for fills, `ShaderRenderScale` (`renderScale`) and `ShaderFrameRate` (`frameRate`).
+`Core::set_shader_prop` keeps them in the node's `ShaderNode`.
 
 - **Compile cache.** `Core::shaders` maps `source_hash` to the compiled program or its error, so an app setting the
   same source again (another view, a list row, a hot reload) compiles once. It is bounded: at 64 entries it is
@@ -89,7 +90,8 @@ videos' `paused`). `Core::set_shader_prop` keeps them in the node's `ShaderNode`
 - **The layer.** Each prop change makes a new `ShaderLayer` (`ShaderLayer::new`): the program, the uniform words as
   the app set them, the animated slots and their animation nodes, `paused`. A uniform name the struct lacks, or a
   value that does not fit its type, is left out with a warning. When the layer equals the previous one nothing is
-  sent; otherwise the node is marked `dirty::SHADER`, and `dirty::ANIMATION` too when the slots' nodes changed.
+  sent. A change marks the node `dirty::SHADER`. A new, removed or moved animated slot, a different binding
+  or a replacement program using slots also marks it `dirty::ANIMATION` to replay even settled values.
 - **Mount item.** `MountItem::Shader { id, layer }` (`None`: nothing to draw) carries an `Arc<ShaderLayer>`; the
   platforms keep the `Arc`, nothing is copied per frame.
 - **Pipeline refusal.** Each fill's source assignment gets a process-unique `ShaderLayer::source_revision`.
@@ -166,9 +168,17 @@ pass between them.
 
 - **Rendering never waits for the GPU.** Frames are read back asynchronously; a slow GPU drops frames instead of
   stalling the main thread.
+- **Frames on a window (Android).** A view with a `TextureView` renders to its window (`show_on_window`) instead of
+  reading pixels back, and a driver spends milliseconds acquiring, submitting and presenting those frames. So
+  `ShaderView::render` only hands the pipeline, the bindings and the writes over (`FrameTarget::window_frame`), and
+  `Renderer::present_frames`, called once a tick has rendered its views, sends them to one thread
+  (`nsh-shader-present`), which draws all of them in one submission and presents each. A view has one frame on its way
+  at most: the next waits for a later tick, and so does configuring the window for a new size. A window that had no
+  texture is rendered again, `collect` (and the view's first frame) follows the present, and letting go of a window
+  waits for the frame being presented. GPU views present from their own render thread, as before.
 - **A frame's writes.** The built-ins (32 bytes) go inline with the frame and the uniforms as bytes it shares
   (`frames::Writes`), written into their buffers just before its commands, on whichever thread submits it (Apple's
-  submitting thread), so a frame keeps the values it was encoded with. The view writes the last frame's uniform bytes
+  submitting thread, Android's presenting one), so a frame keeps the values it was encoded with. The view writes the last frame's uniform bytes
   again in place once no frame on its way holds them and shares them while they stay the same, and an animated slot
   compares only the words it writes: an animated frame's writes allocate nothing as a rule.
 - **Memory.** The device asks for wgpu's `MemoryUsage` hints: on Direct3D 12 and Vulkan its allocator takes blocks of
@@ -195,7 +205,11 @@ pass between them.
   (`show_on_surfaces(false)`), and a running transition shows what it started from until its first frame read back.
 - **Frame pacing.** `wants_frame` is true while something it reads changed, while it is animated and not paused, or
   while a frame is on its way back. Backends call `render` on their frame clock only while it is true, at most once
-  per display frame.
+  per display frame. A fill's `frameRate` limits GPU submissions driven solely by `nsh.time`, using the same
+  positive, finite Hz values as animations (`style::frame_rate`). The display clock keeps ticking to collect frames
+  and react to changes. A successful submission advances the deadline by one interval, keeping fractional display
+  ticks when the rates do not divide evenly. A changed input or a missed interval starts a fresh interval. The
+  shader still sees elapsed time. The web applies the same rule in `shaderFrame` using the callback timestamp.
 - **Pixels.** Frames are 8-bit premultiplied, in the `PixelFormat` the backend asked for (`Rgba`: GDK, Core Graphics,
   Android; `Bgra`: Direct2D, GPUI), rows `stride` bytes apart (`Frame::rows`, `Frame::tight`).
 
@@ -282,7 +296,7 @@ translates the validated module with naga's GLSL back end to GLSL ES 3.00 once p
 and fragment shaders and the names of the built-ins' and uniforms' uniform blocks (bound to 0 and 1). Bounds checks
 are `Restrict`, so out-of-range indices read in range as they do under wgpu. `nsh-platform-web/src/shader.rs`
 encodes the layer for `nsh.js`'s `op_sh` as JSON: the program's key (its hash), both shaders, the block names, the
-words, the slots as `[word, kind]`, `animated` and `paused`.
+words, the slots as `[word, kind]`, `animated`, `paused` and the optional `frameRate` of a fill.
 
 `nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on an `OffscreenCanvas` where there is
 one), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
@@ -291,9 +305,13 @@ is copied on the GPU into the view's own `<canvas class="nsh-shader">` (`drawIma
 first among the view's children and inherits its `border-radius`. The shared canvas fits the largest view that draws
 (`sharedCanvas`): setting a canvas's size reallocates its drawing buffer, and a canvas resized to each view in turn
 (a screen effect drawn among small shaders: twice a frame) costs more than the frames. It shrinks to the views that
-drew once they have needed less for a second (`fitSharedCanvas`). `shaderFrame` runs on `requestAnimationFrame` for
-views that are connected, in sight (an `IntersectionObserver`) and dirty or running, one callback at a time
-(`shaderFrameQueued`); animated values arrive as `op_a`'s `canvas:N` props and are written by `shaderSlot`.
+drew once they have needed less for a second (`fitSharedCanvas`). `shaderFrame` draws the
+views that are connected, in sight (an `IntersectionObserver`) and dirty or running, once per animation frame. It
+shares one `requestAnimationFrame` callback with the engine (`runFrame`): the player's own motions step first (an
+animated scroll, a zoom, a pull, a pan's momentum: `askStep`, never a callback of their own), then the engine's
+animations, then the shaders draw, so a shader and a view that move together show the same moment. A change that comes
+outside that frame waits for the next one. Animated values arrive as `op_a`'s `canvas:N` props and are written by
+`shaderSlot`.
 
 When only constant uniforms change, `encode::ShaderLayers` sends the changed word offsets and bits in one
 `sh` item. The DOM view updates its live buffer in place and keeps its clock, animated slots and pictures.
@@ -322,8 +340,9 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
     window, which iOS renders whole for every backdrop.
   - Web (`shareBackdrops`, before the first view of `shaderFrame` paints): readers grouped the same way
     (`backdropSets`) are painted by one `paintTree` over their union with a map of stops: where painting would stop
-    at a reader, its picture is copied out of the union, and painting stops once the set is empty. A reader whose box meets another
-    shader's that draws this frame, such as one inside it, paints its own in its turn, so it has what that one drew.
+    at a reader, its picture is copied out of the union, and painting stops once the set is empty. Readers in one set
+    are in the same effects. A reader under a transform paints its own, and so does one whose box meets another
+    shader's that draws this frame, such as one inside it, in its turn, so it has what that one drew.
   - Windows reads backdrops back from the window's own target and Linux and Android picture them as their views draw:
     they share no picture.
 - **Built-ins.** `struct Nsh` is 32 bytes: `size`, `time`, `scale`, `progress`, `overflow`, which `@size(12)` pads
@@ -433,7 +452,8 @@ everywhere:
 - **It replaces `animation`.** A page or dialog with a shader comes and goes through it whatever its `animation`
   says, `"none"` included. `animation` is what runs where the shader does not: without a GPU device, with a source
   that did not compile (the core sends `shader: None`), or where the platform cannot take the pictures or put the
-  frames over the change. Such a change takes the page's or the dialog's own motion, at once for `"none"`, never
+  frames over the change. Such a change takes the page's or the dialog's own motion, at once for `"none"` (and for a
+  page's `"default"` on desktop), never
   another motion for the shader's duration. So does a change none of whose frames came back by the time it was to
   end (a slow GPU, a program compiled at its first frame): it takes its own motion from there instead of cutting to
   its end.
@@ -458,24 +478,30 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
 `ShaderInput` and `NavShader` are `["sht", id, ms]`, `["shi", id]` and `["shn", id, layer, ms]`.
 
 - **Pictures.** `paintTree` paints a view's children into a 2D canvas in points (backgrounds, rounded corners,
-  uniform borders, images fitted by `object-fit`, canvases, other shaders' pictures among them, text runs, clipping
-  and opacity; no rotations, gradients or shadows; cross-origin images without CORS are left out so the canvas stays
-  readable, and so are the app's canvases that drew one, which `draw` marks `_tainted` for good, as the browser never
-  clears its own flag). Pictures cover the box plus `overflow` on each side and are uploaded premultiplied
-  (`UNPACK_PREMULTIPLY_ALPHA_WEBGL`), linear and clamped, to the program's sampler uniforms; an input without a
-  picture reads a transparent texture. What each element paints with from its computed style is kept
+  uniform borders, images fitted by `object-fit`, canvases, other shaders' pictures among them, text runs, clipping,
+  opacity and the views' own transforms, perspective approximated; no gradients or shadows; cross-origin images
+  without CORS are left out so the canvas stays readable, and so are the app's canvases that drew one, which `draw`
+  marks `_tainted` for good, as the browser never clears its own flag). Pictures cover the box plus `overflow` on
+  each side and are uploaded premultiplied (`UNPACK_PREMULTIPLY_ALPHA_WEBGL`), linear and clamped, to the program's
+  sampler uniforms; an input without a picture reads a transparent texture. What each element paints with from its computed style is kept
   (`paintStyle`) until a change reaches it: one `MutationObserver` on the root (`watchPaint`) stamps each element a
   mutation changes (`_touched`), and a kept style is read again when it or an ancestor carries a newer stamp, or the
-  color scheme changed; the boxes come from `getBoundingClientRect`, after the one layout the first read makes
-  (painting writes nothing). A picture's canvas is resized only when its size changes (setting a canvas's size
-  reallocates it), else cleared and drawn again; the built-ins and the slots' float view are one buffer per view.
+  color scheme changed. A style that changes with no mutation is never kept: that of an element the browser animates,
+  of what inherits from it, or one an effect hides. The boxes come from `getBoundingClientRect`, after the one layout the first read makes
+  (painting writes nothing). A picture is in its view's own coordinates: under a rotated or scaled ancestor (by a CSS `zoom` too) the boxes
+  come from the layout and the transforms instead. A picture's canvas is resized only when its size changes (setting a
+  canvas's size reallocates it), else cleared and drawn again; the built-ins and the slots' float view are one buffer
+  per view.
 - **Effects.** The output canvas (`nsh-fx-out`) is appended over the children and grows by the overflow; the view
   has `nsh-fx`, which puts its children at opacity 0 (they keep their pointer events and hit testing under the
   canvas) and isolates its stacking. While `paintHost` paints them it lifts `nsh-fx` (`nsh-painting` turns CSS
   transitions off for that moment). A `MutationObserver` with capture `scroll` and `load` listeners marks the
   content stale, as `["shi"]` does; stale pictures are painted again in `shaderFrame`, at most once per animation
-  frame. `shownChange` ignores the shaders' own canvases and painting's class toggles.
-- **Backdrops.** `sample_backdrop` is the root painted up to the view (`paintTree` stops at it), watched by one
+  frame. Views draw in the order they paint (`shadersInOrder`): the shaders in an effect draw before it takes its
+  picture, and a fill, which is under what it holds, before the backdrops there. `shownChange` ignores the
+  shaders' own canvases and painting's class toggles.
+- **Backdrops.** `sample_backdrop` is the root painted up to the view (`paintTree` stops at it), the effects the view
+  is in lifted as their own pictures lift them, watched by one
   observer on the root for every backdrop shader; readers due in the same frame near each other share one painting
   (`shareBackdrops`, "Shared backdrops" above).
 - **Transitions.** `["sht"]` comes first in its batch: the children as they show (or, when one is running, what it

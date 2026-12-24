@@ -32,7 +32,9 @@ the look of the UI nsh draws.
    `README.md` and `AGENTS.md`; update the copy when they change.
 4. **Restraint carries the design.** Hierarchy comes from type scale, weight,
    hairlines and surface depth (card, inset, raised), not colour fills. The
-   only gradients are the surfaces' own top-to-bottom light.
+   only gradients are the surfaces' own top-to-bottom light. Citrus marks one
+   primary button, links, the slogan and what is on; figures, table columns
+   and code names stay in the text colours.
 
 ## Colour
 
@@ -55,13 +57,12 @@ The light variant keeps the design and its material: a white page
 and neutral grays, never tinted: cards and popovers `#ffffff` with a 1px
 border `#e2e2e6`, hairlines `#ececef`, input borders `#d8d8dd`; insets and
 muted fills `#f2f2f4`; raised fills and code `#f7f7f8`, the sidebar
-`#fafafa`. Only the home page uses the banners' pale green, echoing its
-art: the hero and the closing on `#f6f8f4`, the tinted bands on `#f2f5ef`
-(Home.astro), with the panels and code on them white under a green hairline.
+`#fafafa`. The home page's hero and closing sit on a cool `#f8f9fa`, its
+tinted bands on `#f7f7f8`.
 Text, muted and faint
-are the gallery's. The accent token (`--citrus`) becomes `#4f6e0c`
+are the gallery's. The accent token (`--citrus`) becomes `#4b7a1a`
 so it reads as text and lines; the bright citrus stays the fill of accent
-badges and buttons (`--finish-accent-bg`, a `#8cba22` border, a flat fill of the light logo's green `#b4e04a`, text
+badges and buttons (`--finish-accent-bg`, a `#9bcb30` border, a flat fill of the light logo's green `#b4e04a`, text
 `#1b2207`). Status colours for light: up `#138a5a`, danger `#d43a4a`,
 info `#3d63d1`, warn `#b26a00`.
 The values below are the dark theme's.
@@ -73,14 +74,19 @@ The values below are the dark theme's.
   hairline `#1f222a`; text `#eceef1`, muted `#9a9ea5`, faint `#6b6f76`.
 - **Finishes** (`--finish-*`, the gallery's `finish`): cards take the
   site's flat card fill (`--finish-card-bg`), an inner top highlight and a soft shadow;
-  insets (code, the demo stage, the search field, segmented tracks) are
-  recessed with an inner shadow; raised controls (secondary buttons, kbd,
-  segmented thumbs) have a top highlight. Navigation stays quiet: the
-  current nav and sidebar item is a soft tint (`--nav-active`), the sidebar's
-  with a 2px accent bar; scroll areas use thin overlay scrollbars.
-  Primary buttons are light (`#fbfbfc → #d4d6d9`, dark text).
-- **One accent, citrus `#c8f26d`** (text on it `#13160c`): the logo, links,
-  kickers, the current TOC entry, the nsh module's tag in the hero, the
+  insets (code, the demo stage, the search field, keys) are
+  recessed; raised controls (secondary buttons) have a top highlight. A
+  segmented control or tab strip is a track (`--segment-track`) with
+  a thumb lighter than it in both themes (`finish-thumb`). Navigation stays quiet: the
+  current nav and sidebar item is one soft tint (`--nav-active`), with no
+  border, shadow or accent bar; scroll areas use thin overlay scrollbars.
+  The primary button is the citrus fill with dark text, one to a surface;
+  selection never is: a checked box, a switch, a slider's run and a chosen
+  row are neutral, so green keeps to the brand, the main action, links and
+  data. On dark a raised button has an edge clearly lighter than its fill,
+  a fill a touch lighter at the top and a 1px drop without blur. Corners are small (`rounded-md`), never capsules.
+- **One accent, citrus `#b4d975`** (text on it `#13160c`): the logo, links,
+  the slogan, the current TOC entry, the nsh module's tag in the hero, the
   accent of the diagrams. Never a large fill.
 - Status colours: up / success `#45d49a`, danger `#ff6170`, info `#7ea8ff`,
   warn `#ffb547`, as small tinted badges or dots. Callouts take one
@@ -99,7 +105,7 @@ The values below are the dark theme's.
   the language (`pre::before`, from `data-language`) with the copy button,
   a hairline, the code on a faintly tinted surface. Syntax colours per
   theme are Allsum's code palette, the one TextView highlights with:
-  keywords violet, strings green, numbers amber, functions and types blue,
+  keywords violet (citrus-green on dark), strings green, numbers amber, functions and types blue,
   properties gold, built-ins teal, comments faint italic. Tables are clean cards (a faint header tint, 13px muted
   labels, row hairlines). Inline code is a light-touch chip.
 - **A touch of liquid glass**, on floating and layered surfaces only: the nav
@@ -129,7 +135,104 @@ The values below are the dark theme's.
   seven glass arches, rendered with NSH's own `<Shader>` on a soft grey-green
   wash, with the name, slogan and platforms in Figtree.
 
+## The mark
+
+The mark, where the design language starts. The files to use are in
+`public/brand/`, shown on the brand page. Their source is in `design/`, which
+the build does not publish: open `design/index.html` in a browser to see the
+marks drawn by `design/mark.js`.
+
+- **Shape.** The logo's own silhouette, unchanged: one unbroken glass arch
+  over a bead. In the logo the arch is never cut, coloured in parts or
+  filled with objects.
+- **Light comes from the upper left**, everywhere. The left shoulder is the
+  brightest place, and the colour deepens downward, alike in both legs: neither
+  side may look heavier. Highlights sit only at the upper left, are gradients rather than flat white, and stop short of the
+  outline, which stays clean and closed.
+- **On light** (`design/nsh-mark-light.png`): the arch is solid, in a deep, rich
+  green that stays clear on white, with a black glass bead. Pale green light falls through the arch onto the ground,
+  short and close, so the mark stays centred; the bead's own shadow is a
+  neutral grey. No dark or grey shadow around the arch.
+- **On dark** (`design/nsh-mark-dark.png`): the arch is the same green,
+  with no cast light; the bead is white glass that lets a
+  little of the ground through.
+- **The bead contrasts with the arch**, in the logo, in lightness, never in another hue and
+  never in the arch's green. What it reflects is the arch, seen from the
+  light's side and blurred, fading out to the right. Two things it must not
+  become: an eye (a closed ring around a dark core) or a dent (a dark middle
+  in the white bead, which should look raised).
+- **Small sizes and one colour.** Below about 24px glass turns to noise, so
+  `nsh-logo-on-light.svg` and `-on-dark.svg` draw the same glass in a few
+  plain layers. `nsh-logo-solid-black.svg` and `-white.svg` are the shape in
+  one flat ink.
+
+Two glass materials (`design/glass-materials.png`), for surfaces and
+illustrations, not for the logo. They are glass first: even all the way
+through and in their own colour, without green in the arch or the bead.
+
+- **Clear**: the body is transparent and shows only the ground behind it; a
+  neutral wall and its lines of light carry the shape.
+- **White**: white throughout, with a faint cool wall. Its bead is white too
+  and mirrors a white arch.
+
+Variants (`design/mark-variants.png`) say something the logo does not, with
+the same glass, light and proportions. They never stand in for the logo:
+
+- **Progress**: the brand's green light inside a stretch of clear glass. It is
+  light, not paint: the glass keeps its wall, lines and highlights unbroken,
+  and the light is strongest in the middle of the tube and thins out slowly
+  toward the wall and along the arch.
+- **Not an alert.** A stretch of red light in clear glass looks like blood in
+  a tube. Alerts use the status colours in their own components.
+- **Colours** (`design/mark-colours.png`): red, yellow, blue, sky and violet,
+  beside the brand's green. The whole arch is one colour, clear and bright,
+  never dark or muddy. The values are `COLOURS` in `design/mark.js`.
+- **Rainbow**: for many-coloured moments. The colours follow the rainbow's
+  order along the arch and blend into each other; there are no blocks, seams
+  or dividers.
+- In the colours and the rainbow the bead is plain white glass, on light and
+  dark alike, with no colour reflected in it: the arch has colour enough.
+- **Mascot**: the bead becomes two eyes, large black glass pupils with a
+  bright highlight and a small second one. Enough white shows, as a crescent
+  on one side, to read as eyes, and no more, or they stare. Both look the
+  same way.
+
+## The crystal tube
+
+Where the mark's design comes from, and the source for new illustrations,
+progress and decoration. The arch is a crystal tube. The glass arc that closes
+the home page is the same tube as a spirit level, and the green is the liquid
+inside it. Open `design/crystal-tube.html` in a browser to see the liquids
+move; it is a study of the direction, not finished artwork.
+
+- **What moves is liquid; what is at rest is glass.** New ideas start from how
+  a liquid flows, settles, fills or finds its level. A change of shape is
+  glass hardening: the colour calms down until one smooth, clear piece is
+  left, never cut facets or a pattern.
+- **One tube, many liquids.** Colour carries a character, not decoration:
+
+  | Liquid | Behaves like | Suits |
+  |---|---|---|
+  | Green | a spirit level, coming back to balance | the brand, stability, alignment |
+  | Honey | thick and slow, filling up | loading, downloads, what builds up |
+  | Red | a thermometer, rising and falling | load, limits, reminders |
+  | Blue | a laboratory line, running through the tube | transfer, sync, messages |
+  | Several, in segments | parts of one arc, as in the memory arcs | shares, make-up, comparison |
+
+- Liquids are clear and bright, lit from the upper left like the mark. Red is
+  a fresh, light red in a narrow bore, never deep or spreading.
+- One idea to a picture. The tube stays simple and round, without lines,
+  scales or marks drawn across it. No vessels that look like laboratory ware,
+  no animals, and no extra light cast under the logo.
+- It is for the brand and for key moments. Everyday controls stay flat (see
+  [Controls](#controls)), and alerts keep the status colours.
+
 ## Controls
+
+Controls are simple. Buttons have one edge and one light; switches, checkboxes,
+radios and toggles are flat; a selected row or a toggle that is on is plain
+grey. Fields keep their border on hover, and pressing never shrinks a control.
+Layered glass is for the large calls to action only.
 
 Every control is a component of `src/components/ui/`, after shadcn/ui:
 `Button` (variants `default` — the citrus primary —, `secondary` — raised —,
@@ -159,13 +262,27 @@ for article prose (`.doc-content`) and 14px (`0.875rem`) for fenced code blocks
 without nested `em` shrinkage. The home page's headings are in Figtree
 (`@fontsource-variable/figtree`), the banners' face, the site's one webfont.
 
-- Display: `clamp(2.3rem, 4.6vw, 3.75rem)`, weight 680, tracking −0.045em.
-- Section heading: `clamp(1.9rem, 3.4vw, 2.8rem)`, weight 660.
-- Kickers: 0.68rem mono, uppercase, wide tracking, faint (citrus on the
-  home page's sections). Small mono labels
-  — not colour — mark structure (section kicker, sidebar group, "On this page").
+- The home page's name: `clamp(3.4rem, 8.1vw, 7.25rem)`, weight 500, tracking
+  −0.035em; the slogan is scaled to exactly the name's width.
+- A page's title (`.page-head h1`): `clamp(2.4rem, 4.6vw, 3.6rem)`, weight
+  600, tracking −0.03em.
+- Section heading: `clamp(2rem, 4vw, 3.25rem)`, weight 600.
+- Labels are sentence case in the text face: sidebar groups, "On this page",
+  footer columns, table heads. No uppercase, no wide tracking, no kicker over
+  a title, except a docs page's group, which says where the page is. Mono is
+  for code, commands and file names.
+- A figure's unit is a step smaller and muted (`120 FPS`). Columns of numbers
+  are tabular and end-aligned under their heads; an empty cell is `—`.
+- Links and facts side by side are spaced apart, not joined with `·`.
 - Negative and wide tracking are for Latin only: `html[lang^="zh"]` resets
   them.
+- Chinese headings set their punctuation at half width (`halt`); page titles,
+  display headings and short leads break only between words and after
+  punctuation (`keep-all`), article section headings break normally;
+  Chinese paragraphs avoid a one-character last line (`text-wrap-style:
+  pretty`). These rules live in `global.css`, except the home page's section headings,
+  which `Home.astro` adds to `keep-all`.
+  Punctuation touching inline code is set by `src/lib/rehype-cjk-punctuation.js`.
 - Chinese headings, titles and kickers never end with "。" (body sentences
   keep it); English headlines keep their full stop where the component's
   other headlines have one.
@@ -175,7 +292,11 @@ without nested `em` shrinkage. The home page's headings are in Figtree
 - Page width 1280px, gutter 1.5rem (1rem under 640px). Nav, hero, bands and
   footer share the same left edge.
 - Home bands are full-bleed sections separated only by a hairline
-  (`border-top`), content in `.band__inner`.
+  (`border-top`), content in `.band__inner`. A band's title and lead stand in
+  two columns (`.head--wide`), stacked on narrow screens.
+- The footer groups its links in three columns (Learn, Project, Community)
+  beside the logo, the licences on a row under a hairline.
+- On a phone the home page's tables show every column without scrolling.
 - Docs: sidebar (232px) · article (prose capped at 46rem) · "On this page"
   (208px). The TOC hides under 1180px; under 960px the sidebar becomes a
   sticky bar naming the section and page, opening a drop-down list; under
@@ -186,9 +307,10 @@ without nested `em` shrinkage. The home page's headings are in Figtree
 ## The hero
 
 The home hero is the banners' composition drawn live: the name, the citrus
-slogan, the 8 platforms, on the banners' grounds: `#0e1016`, the whole site's
-`--background`, in dark; the pale green `#f6f8f4` in light, which only the
-home page's hero, tinted bands and closing use.
+slogan, the lead and actions, then the 8 platforms on a row under a hairline,
+with the line that names an arch. The ground is the site's `--background` in
+dark and `#f8f9fa` in light (`--hero-ground`); a soft wash of it behind the copy
+keeps the halftone clear of the text on wide screens.
 
 `HeroArches.astro` draws the mark with a fragment shader (WebGL, one pass):
 eight glass arches around a lit citrus tube holding a bead, over a halftone
@@ -223,9 +345,14 @@ in the room `--arch-room` keeps.
 
 ## Motion
 
-Entrances only: `rise` 620ms `cubic-bezier(.16, 1, .3, 1)`, staggered 70ms,
+Entrances: `rise` 620ms `cubic-bezier(.16, 1, .3, 1)`, staggered 70ms,
 inside `prefers-reduced-motion: no-preference`. The live dot pulses slowly
 (2.4s). Nothing conveys meaning through motion alone.
+
+Changing the theme with the switch crosses the whole page over in one 200ms
+fade (`src/lib/theme-change.ts`, a view transition); the controls' own
+transitions rest meanwhile. With reduced motion, and when the system's own
+theme changes, the theme just changes.
 
 ## Content
 

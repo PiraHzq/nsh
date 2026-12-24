@@ -11,8 +11,10 @@ A combobox chooses values from a list of items, one or, with `multiple`, several
 a channel, the languages of a document. Its trigger is an input: typing opens the list and filters it, as shadcn/ui's
 combobox does. It is [Select](./select.md)'s sibling and shares its list, presented as each device expects:
 
-- On the desktops and in desktop browsers, a popup under the field, as wide as the field (the app's `popupStyle` / `popupClass` width sets another) and as tall as its rows up
-  to the room beside it.
+- On the desktops and in desktop browsers, a popup under the field, at least as wide as the field and as wide as the
+  item with the longest title, up to the room beside it, and as tall as its rows up to that room. It keeps its width
+  while the user types. A width in `popupClass` / `popupStyle` changes it: `max-w-*` caps how far it grows past the
+  field, `w-0` keeps it as wide as the field, and `min-w-0` with a width makes it narrower.
 - On phones and tablets, a sheet at the bottom of the screen over a backdrop.
 
 `presentation` picks one of the two on any device, for a host whose conventions differ from the device's:
@@ -126,8 +128,8 @@ fn tag_picker() -> impl IntoElement {
 
 `Combobox` comes from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate in Rust. In Rust, `combobox()` makes
 one with a setter per prop (`.items(..)`, `.value(..)`, `.multiple(..)`) and a listener per event (`.on_change(..)`).
-Its items are `Select`'s: `SelectItem::new(value, title)`, with `.disabled(..)` and `.group(..)`, in sections as a
-select's are (see [Items](./select.md#items)).
+Its items are `Select`'s: `SelectItem::new(value, title)`, with `.keywords(..)`, `.disabled(..)` and `.group(..)`, in
+sections as a select's are (see [Items](./select.md#items)).
 
 ## Value
 
@@ -155,7 +157,7 @@ The trigger is a text input in the combobox's row (its `class` and `style`: the 
 app's `prefix` before it (the chosen items as chips, an icon) and, after it, the clear button, the app's
 `triggerButton` (a chevron) and `suffix`.
 
-- Typing opens the list and filters the items by title, ignoring case; `empty` shows while nothing matches. Down and
+- Typing opens the list and filters the items by title and `keywords`, ignoring case. `empty` shows while nothing matches. Down and
   Up open it too, and a press on the trigger button opens and closes it. So does a press on the input, unless a typed
   query is showing: that press only places the caret. On touch screens the tap that focuses the input opens it.
 - With one value, the input shows the chosen item's title (`placeholder` while there is none). It is selected when
@@ -164,10 +166,15 @@ app's `prefix` before it (the chosen items as chips, an icon) and, after it, the
 
 The query is the combobox's own, starting each opening from `defaultQuery` (else empty), or the app's with `query`:
 `onQueryChange({ query })` reports what is typed, and the app sets `query` to follow it, to filter its own way or to
-suggest a starting point. With `filterable={false}`, the combobox skips its built-in title filter and shows every item
+suggest a starting point. With `filterable={false}`, the combobox skips its built-in filter and shows every item
 in `items` as given (a new query still highlights the first enabled item), so the app can answer the query from a
 server or custom matcher in `onQueryChange`; set `loading` while results are on their way so `empty` waits and the
 list is busy for screen readers.
+
+## Header
+
+`header` is the app's element above the rows (a title), as a select's (see [Header](./select.md#header)). It stays in
+place while the rows scroll.
 
 ## Footer
 
@@ -231,11 +238,12 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `triggerButton` | `.trigger_button(..)` | `JSX.Element` | none | A button after the input (a chevron): a press opens and closes the list. |
 | `prefix` | `.prefix(..)` | `JSX.Element` | none | Content before the input: chips, an icon. |
 | `suffix` | `.suffix(..)` | `JSX.Element` | none | Content after the trigger button. |
+| `header` | `.header(..)` | `JSX.Element` | none | What the popup or sheet shows above the rows: a title. |
 | `empty` | `.empty(..)` | `JSX.Element` | none | What the list shows while no item does (not while `loading`). |
 | `footer` | `.footer(..)` | `JSX.Element` | none | What shows below the rows. |
 | `renderItem` | `.render_item(..)` | `(item: SelectEntry) => JSX.Element` | none | An item's row, drawn by the app from what the item is, never its state: the content follows the row's `group-focus:`, `group-selected:` and `group-disabled:` (`group` in `itemClass`), so a move of the highlight or a toggle draws nothing again; the item's title otherwise. |
 | `renderGroup` | `.render_group(..)` | `(group: SelectGroup) => JSX.Element` | none | A section's header, drawn by the app; its title otherwise. |
-| `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | The field: the row of the prefix, the input, the buttons and the suffix; the list is as wide as it. |
+| `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | The field: the row of the prefix, the input, the buttons and the suffix; the list is at least as wide as it. |
 
 ## Events
 
@@ -246,6 +254,7 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `onQueryChange` | `.on_query_change(\|query\| ..)` | The user typed in the input: `{ query }`. Set `query` to follow it. |
 | `onOpenChange` | `.on_open_change(\|e\| ..)` | The list opened or closed, with why (`{ open, reason }`). Set `open` to follow it. |
 | `onOpen`, `onClose` | `.on_open(..)`, `.on_close(..)` | The list is shown, or gone. |
+| `onPosition` | `.on_position(\|e\| ..)` | As a popup: the popup was placed: `placement` (the side it went on), `bounds` (its frame), `available` (the room on that side). |
 | `onCancel` | `.on_cancel(..)` | The user closed the list without a choice that closes it (Escape or back, a press outside or on the backdrop). |
 
 They come in this order: `onChange` for a choice, or `onCancel` for a close without one, then `onOpenChange`, then
@@ -270,7 +279,8 @@ They come in this order: `onChange` for a choice, or `onCancel` for a close with
 | The suffix | the field, last | the app's own element (`suffix`) |
 | The popup or sheet | over everything, under the field (desktops) or at the bottom (touch screens) | `popupClass`, `popupStyle` |
 | The backdrop | behind the sheet (touch screens) | `backdropClass`, `backdropStyle` |
-| The list | the popup | `listClass`, `listStyle` |
+| The header | the popup, first (`header`) | the app's own element |
+| The list | the popup, after the header | `listClass`, `listStyle` |
 | A section's header | the list, before its items | `groupClass`, `groupStyle`, `renderGroup` |
 | An item's row | the list | `itemClass`, `itemStyle`, `renderItem` (`group-focus:`, `group-selected:`, `group-disabled:` inside, under `group` in `itemClass`) |
 | The empty state | the popup, while no item shows | its own element (`empty`) |

@@ -66,7 +66,7 @@ use objc2_app_kit::{
     NSRunningApplication, NSScreen, NSScreenSaverWindowLevel, NSStatusWindowLevel, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOcclusionState,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowOrderingMode, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_graphics::kCGDesktopIconWindowLevel;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -384,6 +384,9 @@ pub(crate) struct Held {
     closable: Cell<bool>,
     /// Whether the app asked for a transparent window (`transparent`).
     transparent: Cell<bool>,
+    /// Whether it shows in screen captures, once the app has set it
+    /// (`capture`).
+    capture: Cell<Option<bool>>,
     /// Its backdrop under the root.
     backdrop: RefCell<Option<Retained<NSVisualEffectView>>>,
     /// Its title bar.
@@ -398,6 +401,9 @@ pub(crate) struct Held {
     /// deferred to avoid allocating `NSThemeFrame` / titlebar chrome for apps
     /// that only open their own `<Window>` roots; upgraded before showing.
     pub(crate) deferred_chrome: Cell<bool>,
+    /// Whether the standalone app's host window has shown. Its chrome alone
+    /// does not say so: the app may configure the chrome of an unshown host.
+    pub(crate) shown: Cell<bool>,
 }
 
 impl Default for Held {
@@ -416,12 +422,14 @@ impl Default for Held {
             minimizable: Cell::new(true),
             closable: Cell::new(true),
             transparent: Cell::new(false),
+            capture: Cell::new(None),
             backdrop: RefCell::new(None),
             title_bar: TitleBar::default(),
             pending_close: Cell::new(None),
             serial: Cell::new(0),
             focused: Cell::new(false),
             deferred_chrome: Cell::new(false),
+            shown: Cell::new(false),
         }
     }
 }
@@ -920,6 +928,14 @@ fn id_of(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
         .map(|(id, _)| *id)
 }
 
+pub(crate) fn awaiting_first_frame(surface: &Surface, window: &NSWindow) -> bool {
+    surface
+        .windows
+        .borrow()
+        .values()
+        .any(|w| &*w.window == window && matches!(w.showing.get(), Showing::Waiting(_)))
+}
+
 /// The window of root view `root` as a root node id.
 fn window_id(surface: &Surface, root: &NshView) -> NodeId {
     if root.ns() == surface.root.ns() {
@@ -1025,7 +1041,7 @@ fn apply(
         let content_size =
             was_deferred.then(|| window.contentRectForFrameRect(window.frame()).size);
         let hidden = held.title_bar.style.get() == TitleBarStyle::Hidden;
-        window.setStyleMask(style_mask(&StyleInputs {
+        let mask = style_mask(&StyleInputs {
             kind,
             frame: held.frame.get(),
             title_bar_hidden: hidden,
@@ -1033,7 +1049,9 @@ fn apply(
             minimizable: held.minimizable.get(),
             closable: held.closable.get(),
             activate: held.activate.get(),
-        }));
+        });
+        // Only AppKit may change FullScreen, during a full screen transition.
+        window.setStyleMask(mask | (window.styleMask() & NSWindowStyleMask::FullScreen));
         if let Some(size) = content_size {
             window.setContentSize(size);
         }
@@ -1115,6 +1133,11 @@ fn apply(
     if let Some(shadow) = a.shadow {
         window.setHasShadow(shadow);
     }
+    if let Some(capture) = a.capture {
+        held.capture.set(Some(capture));
+        window.setSharingType(sharing_type(capture));
+        crate::popup::set_sharing_type(window, sharing_type(capture));
+    }
     if a.transparent.is_some() || a.backdrop.is_some() {
         let transparent = a.transparent.unwrap_or(held.transparent.get());
         let backdrop = match a.backdrop {
@@ -1129,6 +1152,31 @@ fn apply(
     }
     if let Some(progress) = a.progress {
         dock::set(surface.key(), id, progress);
+    }
+}
+
+/// The sharing type the panels of `window`'s overlays open with, `id` its
+/// root view's node: what the app set (`capture`), else what the host gave
+/// its own window. The getter does not tell the first: on macOS 27.2 it may
+/// stay at `.none` once the window is back in captures.
+pub(crate) fn overlay_sharing_type(
+    surface: &Surface,
+    id: NodeId,
+    window: &NSWindow,
+) -> NSWindowSharingType {
+    with_held(surface, id, |held| held.capture.get())
+        .flatten()
+        .map_or_else(|| window.sharingType(), sharing_type)
+}
+
+/// The sharing type of a window that does (`capture`) or does not show in
+/// screen captures and recordings: `.none` leaves it out of what other
+/// processes read of the screen (screenshots, recordings, screen sharing).
+fn sharing_type(capture: bool) -> NSWindowSharingType {
+    if capture {
+        NSWindowSharingType::ReadOnly
+    } else {
+        NSWindowSharingType::None
     }
 }
 
@@ -1579,9 +1627,11 @@ fn with_target_watch(surface: &Surface, id: NodeId, f: impl FnOnce(&Watch)) {
 
 /// Materializes the standalone host window's standard chrome before it is
 /// shown (or configured with titlebar chrome), when [`crate::run_app`] created
-/// it borderless and deferred because it does not show at launch.
+/// it borderless and deferred because it does not show at launch. Call it only
+/// right before the host shows: it records that ([`Held::shown`]).
 pub(crate) fn ensure_main_chrome(surface: &Surface, window: &NSWindow) {
     let held = &surface.main_window;
+    held.shown.set(true);
     if !held.deferred_chrome.replace(false) {
         return;
     }
@@ -2579,6 +2629,18 @@ fn main_close_press(surface: &Surface, reason: CloseReason) -> bool {
     if held.pending_close.get().is_some() {
         return false;
     }
+    // The engine thread is gone, so it cannot emit Quit or answer a confirm.
+    // Close on the main thread anyway: a last window must end the process
+    // here, including when close would only have hidden a live engine.
+    if !surface.engine_running() {
+        let key = surface.key();
+        held.pending_close.set(Some((held.serial.get(), true)));
+        DispatchQueue::main().exec_async(move || {
+            let _ = crate::app::close_main_window(key);
+            crate::app::engine_thread_lost();
+        });
+        return false;
+    }
     if crate::app::ask_main_window_quit(surface.key(), held.close_on_press.get()) {
         return false;
     }
@@ -3030,7 +3092,6 @@ define_class!(
             let Some(surface) = Surface::with_key(key) else {
                 return;
             };
-            crate::input::window_resigned_key(&surface, id);
             let Some(blur) = pending_blur(&surface, id) else {
                 return;
             };

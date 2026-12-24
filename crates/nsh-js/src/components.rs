@@ -463,6 +463,7 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
             value,
             inline,
             func,
+            call,
         } => {
             let host_js = crate::classes::host_outside_calls(cx);
             let value_spread = value.spread();
@@ -486,6 +487,16 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
                     return Ok(());
                 }
             };
+            // A function given in data, called as a prop's: the render
+            // event names it in place of the prop's.
+            let data_func = match func {
+                Some(ref func) if call => match func.value(&host_js) {
+                    Some(f) => Some(crate::classes::from_raw(f)),
+                    None => return Ok(()),
+                },
+                _ => None,
+            };
+            let func = func.filter(|_| !call);
             if let Some(func) = func {
                 return fn_render(
                     cx,
@@ -508,6 +519,9 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
                 qjs::JS_SetPropertyStr(cx, data, c"value".as_ptr(), value);
                 qjs::JS_SetPropertyStr(cx, data, c"spread".as_ptr(), spread);
                 qjs::JS_SetPropertyStr(cx, data, c"inline".as_ptr(), inline_js);
+                if let Some(f) = data_func {
+                    qjs::JS_SetPropertyStr(cx, data, c"func".as_ptr(), f);
+                }
             }
             component_event(cx, host, RENDER, data)
         }
@@ -1233,10 +1247,13 @@ fn render_component(
     let lazy = (spec.lazy_children && spec.takes_children() && has(cx, props, "children"))
         .then(|| Owned(cx, reactive::new_signal(cx, qjs::JS_FALSE)));
     // Render functions: what they rendered, by (prop, key): `[holder,
-    // root]`, the roots disposed with the component.
+    // root]`, the roots disposed with the component. Made for a component
+    // with render props even when the app passes none: a function in a
+    // prop's data (a table column's `renderCell`) renders through it too.
     let renders = spec
         .renderers()
-        .any(|r| has(cx, props, r))
+        .next()
+        .is_some()
         // SAFETY: a new object.
         .then(|| Owned(cx, unsafe { qjs::JS_NewObject(cx) }));
     if let Some(renders) = &renders {
@@ -1308,8 +1325,10 @@ fn render_component(
     if spec.takes_children() && has(cx, props, "children") {
         let reader = Owned(cx, dom::prop_reader(cx, props, "children"));
         let children = match &lazy {
+            // Read tracked, as the memo below reads them: a lone child's
+            // expression (`{items().map(..)}`) has no effect of its own.
             Some(shown) => {
-                let c = Owned(cx, dom::cond_value(cx, shown.1, reader.1));
+                let c = Owned(cx, dom::cond_prop(cx, shown.1, reader.1));
                 // SAFETY: a live value.
                 if unsafe { qjs::JS_IsException(c.1) } {
                     return Err(c.take());
@@ -1348,7 +1367,8 @@ impl Drop for Owned {
     }
 }
 
-/// A run of a component's props effect: sends the props that changed.
+/// A run of a component's props effect: sends the props that changed. The
+/// ops it queues are one run, which the core applies in one batch.
 unsafe extern "C" fn props_run(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1357,6 +1377,18 @@ unsafe extern "C" fn props_run(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
+    dom::begin_prop_run(cx);
+    // SAFETY: the same data values.
+    let result = unsafe { send_props(cx, data) };
+    dom::end_prop_run(cx);
+    result
+}
+
+/// The body of [`props_run`].
+///
+/// # Safety
+/// `data` holds the four data values of `render_component`.
+unsafe fn send_props(cx: *mut JsContext, data: *mut JsValue) -> JsValue {
     // SAFETY: four data values (`render_component`).
     let (node, props, prev, index) = unsafe { (*data, *data.add(1), *data.add(2), data.add(3)) };
     let index = spec_index(cx, index);
@@ -1506,7 +1538,7 @@ unsafe extern "C" fn call_method(
     // What the running listener wrote reaches the component first: its
     // props follow the app's signals through effects, which a listener's
     // batch runs only at its end.
-    nsh_core::reactive::flush(crate::reactive::Js(cx));
+    nsh_core::reactive::flush(crate::reactive::Js::new(cx));
     // A wrong argument's error names the component (`Stepper.setValue`).
     crate::classes::send(cx, this, args, method.promises(), |host| {
         make(host)
@@ -1649,7 +1681,14 @@ impl Renders {
         ) else {
             return Ok(());
         };
-        let f = Owned(ctx, get(ctx, self.props, &prop));
+        // A function given in data (`func`), else the prop's.
+        let given = Owned(ctx, get(ctx, data, "func"));
+        // SAFETY: a live value.
+        let f = if unsafe { qjs::JS_IsFunction(ctx, given.1) } {
+            given
+        } else {
+            Owned(ctx, get(ctx, self.props, &prop))
+        };
         // SAFETY: a live value.
         if !unsafe { qjs::JS_IsFunction(ctx, f.1) } {
             return Ok(());

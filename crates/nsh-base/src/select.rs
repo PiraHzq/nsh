@@ -79,6 +79,10 @@ pub struct SelectItem {
     /// screen readers say, what search and typeahead match, and the
     /// trigger's value for screen readers while it is chosen.
     pub title: SharedString,
+    /// More words search matches besides the title (`CommandItem::keywords`):
+    /// synonyms, an English name for a translated title.
+    #[prop(default)]
+    pub keywords: Vec<SharedString>,
     /// It cannot be chosen: the keys pass over it, presses do nothing,
     /// `disabled:` styles apply and screen readers say it is dimmed.
     #[prop(default)]
@@ -97,6 +101,16 @@ impl SelectItem {
             title: title.into(),
             ..Self::default()
         }
+    }
+
+    /// More words search matches ([`SelectItem::keywords`]).
+    pub fn keywords<I, S>(mut self, keywords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<SharedString>,
+    {
+        self.keywords.extend(keywords.into_iter().map(Into::into));
+        self
     }
 
     /// Whether it cannot be chosen ([`SelectItem::disabled`]).
@@ -239,8 +253,8 @@ pub struct SelectProps {
     /// trigger shows it, muted, where the app gives no `trigger`; screen
     /// readers hear it as the trigger's value then.
     pub placeholder: Prop<Option<SharedString>>,
-    /// A search field above the items filters them by title (ignoring
-    /// case); `empty` shows while none matches.
+    /// A search field above the items filters them by title and keywords
+    /// (ignoring case); `empty` shows while none matches.
     #[prop(default)]
     pub searchable: Prop<bool>,
     /// The search field's placeholder.
@@ -390,6 +404,11 @@ pub struct SelectProps {
     /// `disabled`, and the states the app gives the element itself stay
     /// (`invalid` for a select the app's checks reject, `busy`).
     pub trigger: Prop<Option<Slot>>,
+    /// What the popup (the sheet on touch screens) shows above the search
+    /// field and the rows: a title. It stays in place while the rows scroll,
+    /// and its element is the app's, styled by its own classes. The keyboard
+    /// stays with the list (Tab closes it), so it holds no controls.
+    pub header: Prop<Option<Slot>>,
     /// What the list shows while no item does (a search that matches
     /// nothing, no items).
     pub empty: Prop<Option<Slot>>,
@@ -428,6 +447,11 @@ pub enum SelectEvent {
     /// The user tried to close the list without choosing (Escape or back,
     /// a press outside or on the backdrop).
     Cancel,
+    /// As a popup: the popup was placed: the side it went on (the other
+    /// side of `placement` when only that one had room), its frame in the
+    /// root view and the room on that side.
+    #[args(placement, bounds, available)]
+    Position(Placement, Bounds<Points>, Size<Points>),
 }
 
 /// The value, the app's when it sets one, else the select's own.
@@ -493,7 +517,8 @@ enum Opening {
 /// Page Up and Down; letters and digits by typeahead), Return, Space or a
 /// press choose, Escape, back and a press outside close it; with
 /// `searchable` a field above the items filters them, with `cleanable` a
-/// button after the trigger clears the value. The value is `value` and
+/// button after the trigger clears the value; `header` shows above the
+/// search field and the items. The value is `value` and
 /// `onChange` (or the select's own, from `defaultValue`), the open state
 /// `open` and `onOpenChange` (or its own), the search's query `query` and
 /// `onQueryChange` (or the field's own, from `defaultQuery`). It looks like
@@ -733,6 +758,9 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
                 anchor.focus_back(popup);
             }
         }),
+        position: Rc::new(move |p: &OverlayPosition| {
+            cx.emit(SelectEvent::Position(p.placement, p.bounds, p.available));
+        }),
     };
     let parts = Parts {
         frame: DropdownFrame {
@@ -760,6 +788,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
         item_style: props.item_style,
         group_class: props.group_class,
         group_style: props.group_style,
+        header: props.header,
         search: Some(listbox::SearchField {
             class: props.search_class,
             style: props.search_style,

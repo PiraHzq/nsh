@@ -217,7 +217,9 @@ pub(crate) trait Driver: Send {
     fn end_audio(&mut self) -> Result<(), String> {
         Err(headless_only("ending a player"))
     }
-    fn texts(&mut self) -> Result<Vec<String>, String>;
+    /// The texts on screen, in order; with a selector, the text each view
+    /// it matches shows ([`crate::screen::Screen::match_texts`]).
+    fn texts(&mut self, selector: Option<&str>) -> Result<Vec<String>, String>;
     /// Why the app's engine stopped (its thread panicked), when no step
     /// failed with it yet: the test fails with it even when no step came
     /// after. Given once.
@@ -249,6 +251,16 @@ pub(crate) trait Driver: Send {
     ) -> Result<(), String> {
         let _ = (name, data);
         Err(headless_only(&format!("`nativeEvent({selector:?})`")))
+    }
+    /// The commands the native component `selector` names was sent since
+    /// it mounted (`app.nativeCommands`). A real platform runs the
+    /// component itself.
+    fn native_commands(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<Vec<crate::screen::NativeCommand>>, String> {
+        let _ = selector;
+        Err(headless_only("`nativeCommands()`"))
     }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String>;
     /// The views on screen with their frames, in tree order
@@ -501,14 +513,17 @@ impl Driver for Headless {
     fn unreported_stop(&mut self) -> Option<String> {
         Headless::unreported_stop(self)
     }
-    fn texts(&mut self) -> Result<Vec<String>, String> {
+    fn texts(&mut self, selector: Option<&str>) -> Result<Vec<String>, String> {
         self.catch_up();
-        Ok(self
-            .screen()
-            .texts()
-            .into_iter()
-            .map(str::to_owned)
-            .collect())
+        match selector {
+            Some(selector) => self.screen().match_texts(selector),
+            None => Ok(self
+                .screen()
+                .texts()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()),
+        }
     }
     fn count(&mut self, selector: &str) -> Result<usize, String> {
         self.catch_up();
@@ -551,6 +566,13 @@ impl Driver for Headless {
         data: nsh_core::JsonValue,
     ) -> Result<(), String> {
         Headless::native_event(self, selector, name, data)
+    }
+    fn native_commands(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<Vec<crate::screen::NativeCommand>>, String> {
+        self.catch_up();
+        self.screen().native_commands(selector)
     }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
         self.catch_up();
@@ -1094,8 +1116,10 @@ impl Driver for Remote {
             .map(crate::pick_protocol::from_wire_pick)
             .collect())
     }
-    fn texts(&mut self) -> Result<Vec<String>, String> {
-        self.query(TestStep::Texts)
+    fn texts(&mut self, selector: Option<&str>) -> Result<Vec<String>, String> {
+        self.query(TestStep::Texts {
+            selector: selector.map(Into::into),
+        })
     }
     fn count(&mut self, selector: &str) -> Result<usize, String> {
         self.query(TestStep::Count {
@@ -1351,5 +1375,20 @@ mod tests {
             false,
         );
         assert!(bad.layout_nodes().is_err());
+    }
+
+    #[test]
+    fn remote_driver_refuses_headless_only_native_command_queries() {
+        let mut remote = Remote::new(
+            Box::new(StubHost(Arc::new(Mutex::new(Value::Null)))),
+            Arc::default(),
+            false,
+        );
+        let read_err = remote.native_commands("id:wifi").unwrap_err();
+        assert_eq!(
+            crate::failure::code_of(&read_err),
+            Some(crate::failure::UNSUPPORTED),
+            "{read_err}"
+        );
     }
 }

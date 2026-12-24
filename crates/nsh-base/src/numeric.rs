@@ -161,31 +161,77 @@ impl Range {
     pub(crate) fn step_by(&self, v: f64, steps: f64) -> f64 {
         let step = self.key_step();
         let from = self.clamp(v);
-        let next = from + steps * step;
-        if self.step > 0.0 {
-            // From an off-grid `max` (a value of its own), a step down
-            // reaches the last grid value below it, not the one before.
-            if steps < 0.0 && from >= self.max {
-                let whole = ((self.max - self.min) / step + 1e-9).floor();
-                let last = self.round(self.min + whole * step);
-                if last < self.max {
-                    return self.snap(last + (steps + 1.0) * step);
-                }
-            }
-            // From a value off the grid (the app's), the first step lands
-            // on the grid in its direction rather than one step away.
-            let snapped = self.snap(next);
-            let off = (self.snap(from) - from).abs() > step * 1e-9;
-            if off {
-                let grid = self.snap(from);
-                if steps > 0.0 && grid > from || steps < 0.0 && grid < from {
-                    return grid;
-                }
-            }
-            snapped
-        } else {
-            self.clamp(next)
+        if self.step == 0.0 {
+            return self.clamp(from + steps * step);
         }
+        if steps.is_nan() {
+            return self.min;
+        }
+        if steps == 0.0 {
+            return self.snap(from);
+        }
+        if self.max <= self.min {
+            return self.min;
+        }
+        let span = (self.max - self.min) / step;
+        if !span.is_finite() || span >= 9e15 {
+            return self.snap(from + steps * step);
+        }
+        // The valid values of the range are `min + k * step` for `0..=last_k`,
+        // followed by `top` (`max` rounded) when the final segment is shorter
+        // than a full step. Stepping moves along that ordered sequence so a
+        // short final segment never causes an off-grid value to skip a valid
+        // value in either direction.
+        let mut last_k = span.floor();
+        if self.round(self.min + (last_k + 1.0) * step) <= self.max {
+            last_k += 1.0;
+        } else if last_k > 0.0 && self.round(self.min + last_k * step) > self.max {
+            last_k -= 1.0;
+        }
+        let last_grid = self.clamp(self.round(self.min + last_k * step));
+        let top = self.clamp(self.round(self.max));
+        let has_top = top > last_grid;
+        let max_idx = if has_top { last_k + 1.0 } else { last_k };
+        let value_at = |idx: f64| {
+            let idx = idx.clamp(0.0, max_idx);
+            if has_top && idx >= max_idx {
+                top
+            } else {
+                self.clamp(self.round(self.min + idx * step))
+            }
+        };
+        let tol = step * 1e-9;
+        let top_tol = if has_top {
+            tol.min((top - last_grid) * 1e-3)
+        } else {
+            tol
+        };
+        let target = if from >= top - top_tol {
+            max_idx + steps.round()
+        } else {
+            let nearest_k = ((from - self.min) / step).round().clamp(0.0, last_k);
+            let nearest = value_at(nearest_k);
+            let grid_tol = if has_top && from > last_grid {
+                top_tol
+            } else {
+                tol
+            };
+            if (from - nearest).abs() <= grid_tol {
+                nearest_k + steps.round()
+            } else {
+                let (lo, hi) = if from > nearest {
+                    (nearest_k, nearest_k + 1.0)
+                } else {
+                    ((nearest_k - 1.0).max(0.0), nearest_k)
+                };
+                if steps > 0.0 {
+                    hi + (steps - 1.0).max(0.0).round()
+                } else {
+                    lo + (steps + 1.0).min(0.0).round()
+                }
+            }
+        };
+        value_at(target)
     }
 
     /// `v` moved a tenth of the way along the range (`direction` 1 up, -1
@@ -217,13 +263,11 @@ impl Range {
 }
 
 /// A number's text with its other spellings made ASCII (`gpui-base`'s
-/// `normalize_number_input`): full-width digits, signs and dot, the minus
-/// sign (U+2212) and the ideographic full stop; and a decimal comma (a
-/// full-width one too), which the decimal key of many languages' keyboards
-/// types, read as the decimal point while the text has no point of its own.
-pub(crate) fn normalize_number_text(text: &str) -> String {
-    let ascii: String = text
-        .chars()
+/// `normalize_number_input`): full-width digits, signs, dot and comma, the
+/// minus sign (U+2212) and the ideographic full stop. A decimal comma stays
+/// a comma: this is the text the field shows.
+pub(crate) fn ascii_number_text(text: &str) -> String {
+    text.chars()
         .map(|c| match c {
             '\u{FF10}'..='\u{FF19}' => char::from_u32(c as u32 - 0xFF10 + '0' as u32).unwrap_or(c),
             '\u{FF0B}' => '+',
@@ -232,11 +276,35 @@ pub(crate) fn normalize_number_text(text: &str) -> String {
             '\u{FF0C}' => ',',
             c => c,
         })
-        .collect();
-    if !ascii.contains('.') && ascii.matches(',').count() == 1 {
+        .collect()
+}
+
+/// Whether `text` writes its decimals after a comma, as the decimal key of
+/// many languages' keyboards types it: one comma and no point.
+pub(crate) fn has_decimal_comma(text: &str) -> bool {
+    !text.contains('.') && text.matches(',').count() == 1
+}
+
+/// A number's text made ASCII ([`ascii_number_text`]) with a decimal comma
+/// (a full-width one too) read as the decimal point: the text the field's
+/// number is read from.
+pub(crate) fn normalize_number_text(text: &str) -> String {
+    let ascii = ascii_number_text(text);
+    if has_decimal_comma(&ascii) {
         ascii.replacen(',', ".", 1)
     } else {
         ascii
+    }
+}
+
+/// `text`, a number the input wrote itself (a step, a value held to a
+/// bound, the app's value), with the decimal separator of `like`, the
+/// field's text: a comma when the user typed one, else the point.
+pub(crate) fn with_separator_of(text: String, like: &str) -> String {
+    if has_decimal_comma(&ascii_number_text(like)) {
+        text.replacen('.', ",", 1)
+    } else {
+        text
     }
 }
 
@@ -411,6 +479,74 @@ mod tests {
         assert_eq!(frac.step_by(10.0, -1.0), 9.0);
         assert_eq!(r.step_by(10.0, -1.0), 9.0);
         assert_eq!(linear(0.0, 0.3, 0.1).step_by(0.3, -1.0), 0.2);
+        // Off-grid values in a short tail step to the adjacent valid value.
+        assert_eq!(r.step_by(9.8, -1.0), 9.0);
+        assert_eq!(r.step_by(9.5, -1.0), 9.0);
+        assert_eq!(r.step_by(9.2, -1.0), 9.0);
+        assert_eq!(r.step_by(9.8, 1.0), 10.0);
+        assert_eq!(r.step_by(9.2, 1.0), 10.0);
+        assert_eq!(r.step_by(9.8, -2.0), 6.0);
+        // Off-grid values before the last grid point do not jump to max.
+        assert_eq!(r.step_by(6.5, 1.0), 9.0);
+        assert_eq!(r.step_by(7.0, 1.0), 9.0);
+        assert_eq!(r.step_by(7.4, 1.0), 9.0);
+        assert_eq!(r.step_by(7.6, 1.0), 9.0);
+        assert_eq!(r.step_by(7.0, -1.0), 6.0);
+        assert_eq!(frac.step_by(10.3, -1.0), 10.0);
+        assert_eq!(frac.step_by(10.3, 1.0), 10.4);
+        assert_eq!(frac.step_by(9.4, 1.0), 10.0);
+        // Float noise on the grid still steps cleanly along the grid.
+        assert_eq!(linear(0.0, 1.0, 0.1).step_by(0.1 + 0.2, -1.0), 0.2);
+        assert_eq!(linear(0.0, 1.0, 0.1).step_by(0.1 + 0.2, 1.0), 0.4);
+    }
+
+    #[test]
+    fn stepping_never_skips_valid_values_across_a_short_last_step() {
+        let cases: &[(Range, &[f64])] = &[
+            (linear(0.0, 10.0, 3.0), &[0.0, 3.0, 6.0, 9.0, 10.0]),
+            (
+                linear(0.0, 10.4, 1.0),
+                &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 10.4],
+            ),
+            (linear(0.0, 1.0, 0.3), &[0.0, 0.3, 0.6, 0.9, 1.0]),
+            (linear(0.0, 0.3, 0.1), &[0.0, 0.1, 0.2, 0.3]),
+            (linear(-10.0, 0.0, 3.0), &[-10.0, -7.0, -4.0, -1.0, 0.0]),
+            (linear(0.0, 10.0, 3.5), &[0.0, 3.5, 7.0, 10.0]),
+            (linear(0.0, 2.0, 5.0), &[0.0, 2.0]),
+        ];
+        for (range, valid) in cases {
+            let mut up = vec![range.min()];
+            let mut cur = range.min();
+            for _ in 1..valid.len() {
+                cur = range.step_by(cur, 1.0);
+                up.push(cur);
+            }
+            assert_eq!(up.as_slice(), *valid, "stepping up {range:?}");
+            assert_eq!(range.step_by(range.max(), 1.0), range.max());
+
+            let mut down = vec![range.max()];
+            let mut cur = range.max();
+            for _ in 1..valid.len() {
+                cur = range.step_by(cur, -1.0);
+                down.push(cur);
+            }
+            down.reverse();
+            assert_eq!(down.as_slice(), *valid, "stepping down {range:?}");
+            assert_eq!(range.step_by(range.min(), -1.0), range.min());
+
+            for pair in valid.windows(2) {
+                let (lo, hi) = (pair[0], pair[1]);
+                for f in [0.1, 0.5, 0.8, 0.95] {
+                    let v = lo + (hi - lo) * f;
+                    assert_eq!(
+                        range.step_by(v, -1.0),
+                        lo,
+                        "{range:?} stepping down from {v}"
+                    );
+                    assert_eq!(range.step_by(v, 1.0), hi, "{range:?} stepping up from {v}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -598,6 +734,10 @@ mod tests {
         assert_eq!(normalize_number_text("－1，5"), "-1.5");
         assert_eq!(normalize_number_text("1,234.5"), "1,234.5");
         assert_eq!(normalize_number_text("1,2,3"), "1,2,3");
+        assert_eq!(ascii_number_text("－1，5"), "-1,5");
+        assert_eq!(with_separator_of("2.5".into(), "1,5"), "2,5");
+        assert_eq!(with_separator_of("2.5".into(), "1.5"), "2.5");
+        assert_eq!(with_separator_of("3".into(), "1,5"), "3");
     }
 
     #[test]

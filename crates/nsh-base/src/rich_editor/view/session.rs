@@ -95,8 +95,9 @@ pub type EventListener = Arc<dyn Fn(&SessionEvent) + Send + Sync>;
 /// the screen: what a view registers with [`EditorSession::attach_geometry`].
 /// Coordinates are the view's own.
 pub trait ViewGeometry: Send + Sync {
-    /// The caret's box at `pos`.
-    fn coords_at_pos(&self, pos: usize) -> Option<Bounds<Points>>;
+    /// The caret's box at `pos`; at a soft line break, `side < 0` gives the
+    /// end of the line before and `side >= 0` the start of the line after.
+    fn coords_at_pos(&self, pos: usize, side: i32) -> Option<Bounds<Points>>;
     /// The document position at `point`.
     fn pos_at_coords(&self, point: Point<Points>) -> Option<usize>;
     /// The box around the selection (a node selection's: its node's).
@@ -374,10 +375,17 @@ impl EditorSession {
     /// transactions included) and notifying the subscribers. A transaction
     /// the state refuses changes nothing.
     pub fn dispatch(&self, tr: Transaction) -> Result<(), StateError> {
+        self.try_dispatch(tr).map(|_| ())
+    }
+
+    /// [`EditorSession::dispatch`], and whether a plugin's filter let `tr`
+    /// through. The app's `dispatch_transaction` may commit it later, so
+    /// one it takes counts as let through.
+    fn try_dispatch(&self, tr: Transaction) -> Result<bool, StateError> {
         let custom = self.lock().dispatch.clone();
         if let Some(custom) = custom {
             custom(self, tr);
-            return Ok(());
+            return Ok(true);
         }
         let (old, state, applied) = {
             let mut inner = self.lock();
@@ -385,13 +393,13 @@ impl EditorSession {
             let (state, applied) = old.apply_transaction(tr)?;
             if applied.is_empty() {
                 // A filter dropped it.
-                return Ok(());
+                return Ok(false);
             }
             inner.state = state.clone();
             (old, state, applied)
         };
         self.after_change(&old, &state, &applied);
-        Ok(())
+        Ok(true)
     }
 
     /// Makes `state` the state, as `applied` (the transactions that made
@@ -426,15 +434,18 @@ impl EditorSession {
     }
 
     /// Runs `command` on the current state, dispatching what it does:
-    /// whether it applied.
+    /// whether it applied. It did not when the state refuses its
+    /// transaction (a plugin's filter, such as the character limit). With a
+    /// `dispatch_transaction` set, the answer is the command's own.
     pub fn run(&self, command: &BoxCommand) -> bool {
         let state = self.state();
         let mut trs = Vec::new();
-        let applied = command(&state, Some(&mut |tr| trs.push(tr)));
+        let mut applied = command(&state, Some(&mut |tr| trs.push(tr)));
         for tr in trs {
-            if let Err(e) = self.dispatch(tr) {
+            applied &= self.try_dispatch(tr).unwrap_or_else(|e| {
                 log::warn!("RichEditor: a command's transaction was refused: {e}");
-            }
+                false
+            });
         }
         applied
     }
@@ -597,9 +608,11 @@ impl EditorSession {
     }
 
     /// The caret's box at `pos` in the view showing the session, if one
-    /// is (Tiptap's `coordsAtPos`).
-    pub fn coords_at_pos(&self, pos: usize) -> Option<Bounds<Points>> {
-        self.geometry()?.coords_at_pos(pos)
+    /// is (ProseMirror's `coordsAtPos(pos, side)`): at a soft line break,
+    /// `side < 0` gives the end of the line before and `side >= 0` the
+    /// start of the line after.
+    pub fn coords_at_pos(&self, pos: usize, side: i32) -> Option<Bounds<Points>> {
+        self.geometry()?.coords_at_pos(pos, side)
     }
 
     /// The document position at `point` in the view showing the session
@@ -631,7 +644,7 @@ impl EditorSession {
         let geometry = self.geometry()?;
         self.refresh_geometry();
         let shift = geometry.page_shift()?;
-        let b = geometry.coords_at_pos(pos)?;
+        let b = geometry.coords_at_pos(pos, 1)?;
         Some(Bounds::new(
             Point::new(b.origin.x - shift.x, b.origin.y - shift.y),
             b.size,
@@ -878,8 +891,12 @@ mod tests {
 
     use super::*;
     use crate::rich_editor::{
-        commands::command,
-        extensions::starter,
+        commands::{command, tiptap},
+        extensions::{
+            character_count::{CharacterCountOptions, character_count},
+            starter,
+        },
+        model::Fragment,
         state::{EditorStateConfig, TextSelection},
     };
 
@@ -945,6 +962,43 @@ mod tests {
         assert!(s.is_active(Some("bold"), None));
         assert!(s.is_active(Some("paragraph"), None));
         assert!(!s.run(&command(|_, _| false)));
+    }
+
+    #[test]
+    fn a_command_the_state_refuses_did_not_apply() {
+        let schema = starter::schema();
+        let mut plugins = starter::plugins(&schema);
+        plugins.push(character_count(CharacterCountOptions {
+            limit: Some(5),
+            ..Default::default()
+        }));
+        let state =
+            EditorState::create(EditorStateConfig::new(schema.clone()).plugins(plugins)).unwrap();
+        let s = EditorSession::new(state, NodeViews::new());
+        let insert = |text: &str| {
+            tiptap::insert_content(
+                Fragment::from(vec![schema.text(text, vec![])]),
+                Default::default(),
+            )
+        };
+        assert!(s.run(&insert("four")));
+        assert!(!s.run(&insert("{ticket_no}")));
+        assert_eq!(s.state().doc().text_content(), "four");
+        assert!(s.run(&insert("5")));
+        assert_eq!(s.state().doc().text_content(), "four5");
+        // Another state's transaction fails to apply.
+        let stale = s.state();
+        let mut tr = s.state().tr();
+        tr.delete(1, 2).unwrap();
+        s.dispatch(tr).unwrap();
+        assert!(!s.run(&command(move |_, dispatch| {
+            if let Some(dispatch) = dispatch {
+                let mut tr = stale.tr();
+                tr.delete(1, 2).unwrap();
+                dispatch(tr);
+            }
+            true
+        })));
     }
 
     #[test]
@@ -1027,6 +1081,6 @@ mod tests {
         assert!(s.is_editable());
         s.set_editable(false);
         assert!(!s.is_editable());
-        assert!(s.coords_at_pos(0).is_none());
+        assert!(s.coords_at_pos(0, 1).is_none());
     }
 }

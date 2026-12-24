@@ -1,6 +1,9 @@
 import { itemsProps } from "./list.js";
 // Rust component descriptors supply the public props, slots and ref API.
-export function createComponents(invoke, values, reactive, dom) {
+export function createComponents(invoke, values, reactive, dom, wake) {
+  // Queues work for the core, which only a pump of the engine takes: the app may be in a timer of the browser's,
+  // which nothing pumps after.
+  const write = (op, args) => { const result = invoke(op, args); wake(); return result; };
   const states = new WeakMap();
   const handler = name => "on" + name[0].toUpperCase() + name.slice(1);
   // Props each read from the latest value of `read` (a method bound to it).
@@ -16,14 +19,14 @@ export function createComponents(invoke, values, reactive, dom) {
     const owner = reactive.getOwner();
     const state = { node, props, owner, renders: new Map(), lazy: reactive.signal(false) };
     states.set(node, state);
-    if (spec.events.length || spec.lazy || spec.props.some(p => p.kind === "renderer")) invoke(305, [node, "onNativeEvent", true]);
+    if (spec.events.length || spec.lazy || spec.props.some(p => p.kind === "renderer")) write(305, [node, "onNativeEvent", true]);
     // The core's presence record (`Scope::has_listeners`) must see TSX
     // handlers too, as the native JS host reports them.
     if (spec.events.some(name => handler(name) in props)) {
-      invoke(316, [node, true]);
-      reactive.cleanup(() => invoke(316, [node, false]));
+      write(316, [node, true]);
+      reactive.cleanup(() => write(316, [node, false]));
     }
-    const disposeRender = entry => { invoke(306, [node, entry.holder]); entry.dispose(); };
+    const disposeRender = entry => { write(306, [node, entry.holder]); entry.dispose(); };
     reactive.cleanup(() => { for (const entries of state.renders.values()) for (const entry of entries.values()) disposeRender(entry); state.renders.clear(); });
     let anchor = null;
     for (const prop of spec.props) {
@@ -53,10 +56,15 @@ export function createComponents(invoke, values, reactive, dom) {
           previous.set(name, value);
         } catch (error) { failed ??= error; }
       };
-      for (const prop of spec.props) {
-        if (prop.kind === "value" || prop.kind === "renderer") update(prop.name, value => invoke(206, [spec.id, node, prop.name, value]));
-      }
-      for (const name of spec.hostProps) update(name, value => rt.prop(node, name, value));
+      // The ops of one run are the props this update wrote: the core applies
+      // them in one batch (op 210 starts the run, 211 ends it).
+      invoke(210, []);
+      try {
+        for (const prop of spec.props) {
+          if (prop.kind === "value" || prop.kind === "renderer") update(prop.name, value => write(206, [spec.id, node, prop.name, value]));
+        }
+        for (const name of spec.hostProps) update(name, value => rt.prop(node, name, value));
+      } finally { invoke(211, []); }
       if (failed) throw failed;
     });
     if (typeof props.ref === "function") {
@@ -65,7 +73,8 @@ export function createComponents(invoke, values, reactive, dom) {
       reactive.untracked(() => props.ref(api));
     }
     if (spec.props.some(prop => prop.kind === "children") && "children" in props) {
-      const children = spec.lazy ? rt.cond(state.lazy, () => props.children) : reactive.computed(() => props.children);
+      // Tracked, lazy or not: a lone child's expression has no effect of its own.
+      const children = reactive.computed(() => spec.lazy && !state.lazy() ? undefined : props.children);
       rt.insert(node, children, anchor);
     }
     return node;
@@ -76,24 +85,28 @@ export function createComponents(invoke, values, reactive, dom) {
     component(id, name, value) {
       const current = state(id);
       if (!current) return;
-      reactive.batch(() => reactive.runWithOwner(current.owner, () => reactive.untracked(() => reactive.protect(() => {
+      reactive.batch(() => reactive.listen(current.owner, () => {
         const fn = current.props[handler(name)];
         if (typeof fn === "function") return fn(value);
-      }))));
+      }));
     },
     children(id, wanted) { state(id)?.lazy.set(wanted); },
     // `func`: a function the component holds itself, called once per key
     // with props reading the latest value, which later renders set in place.
     // `spread`: the value (an array) is the function's arguments (an `InContext`'s).
-    render(id, prop, key, value, spread, inline, func) {
+    // `call`: with `func`, call it again for each value, as a prop's (a
+    // function given in data, a table column's `renderCell`).
+    render(id, prop, key, value, spread, inline, func, call) {
       const current = state(id);
       if (!current) return;
       const isInline = Boolean(inline);
+      let given;
+      if (typeof func === "function" && call) [given, func] = [func, undefined];
       const held = typeof func === "function" ? current.renders.get(prop)?.get(key) : undefined;
       if (held?.value && held.inline === isInline) return held.value.set(value);
       reactive.runWithOwner(current.owner, () => reactive.protect(() => {
         this.unrender(id, prop, key);
-        const render = typeof func === "function" ? func : current.props[prop];
+        const render = typeof func === "function" ? func : given ?? current.props[prop];
         if (typeof render !== "function") return;
         return reactive.root(dispose => {
           const signal = typeof func === "function" ? reactive.signal(value) : undefined;
@@ -111,7 +124,7 @@ export function createComponents(invoke, values, reactive, dom) {
       const current = state(id), entries = current?.renders.get(prop), entry = entries?.get(key);
       if (!entry) return;
       entries.delete(key);
-      invoke(306, [current.node, entry.holder]);
+      write(306, [current.node, entry.holder]);
       entry.dispose();
     },
   };

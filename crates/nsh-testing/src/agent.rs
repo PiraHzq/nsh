@@ -137,25 +137,25 @@ pub struct Model {
     /// A test holds the app's manual clock ([`Model::move_clock`] with
     /// [`ClockChange::Pause`]): its platform's animations are timed by it
     /// meanwhile ([`Model::clock_held`]).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     clock_held: std::sync::atomic::AtomicBool,
     /// The hold now on, if any: when it began and where the engine's clock
     /// stood then ([`Model::hold`]).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     hold: Mutex<Option<Hold>>,
     /// How the holds of the app's manual clock that ended since a platform
     /// last took one ended ([`Release`]), summed: what a platform that times
     /// its animations by the held clock takes to let them go on from where
     /// they stood, in place of jumping by the holds' real time
     /// ([`Model::take_release`]).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     released: Mutex<Option<Release>>,
 }
 
 /// The beginning of a hold of the app's manual clock ([`Model::hold`]): for
 /// a platform that times its animations by the engine's clock while it is
 /// held.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hold {
     /// When the engine took the hold.
@@ -167,7 +167,7 @@ pub struct Hold {
 /// How holds of the app's manual clock ended ([`Model::take_release`]): for
 /// a platform that times its animations by the engine's clock while it is
 /// held.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy)]
 pub struct Release {
     /// How far the engine's clock moved through them: what the test moved
@@ -177,7 +177,7 @@ pub struct Release {
     pub held: std::time::Duration,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 impl Release {
     /// What they leave on a clock that goes on from where the animations
     /// stood: in seconds, how far the engine's clock moved through the
@@ -339,6 +339,9 @@ struct State {
     batches: u64,
     /// When the last one was.
     last: Option<Instant>,
+    /// `batches` when the running app's engine was set up: those before
+    /// are an app it replaced (a build loaded since).
+    started_at: u64,
     /// What the app threw since the last step looked: the latest
     /// [`KEPT_ERRORS`], as a development session's app may run long
     /// without a step looking.
@@ -489,6 +492,7 @@ impl Model {
             if state.batches > 0 {
                 state.screen = state.screen.restarted();
             }
+            state.started_at = state.batches;
         }
         let mut setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         let Some(setup) = &mut *setup else { return };
@@ -652,17 +656,17 @@ impl Model {
         clock: &nsh_core::time::Clock,
         held: bool,
     ) -> Result<(), String> {
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             let _ = (engine, clock, held);
             Err(crate::failure::unsupported_here(
                 if held { "clock.pause" } else { "clock.resume" },
-                "with `--target` it runs on Windows only for now; run the test without `--target`",
+                "with `--target` it runs on Windows, Linux and macOS only for now; run the test without `--target`",
             ))
         }
-        // (Windows times its animations by the engine's clock while a test
-        // holds it.)
-        #[cfg(target_os = "windows")]
+        // (Windows, Linux and macOS time their animations by the engine's clock
+        // while a test holds it.)
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let clock = clock.clone();
@@ -689,7 +693,7 @@ impl Model {
 
     /// Notes what the engine took: a hold now on, or one let go
     /// ([`Model::hold`], [`Model::take_release`]).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn noted(&self, held: bool, taken: Hold) {
         let mut hold = self.hold.lock().unwrap_or_else(|e| e.into_inner());
         if held {
@@ -736,16 +740,16 @@ impl Model {
     /// when it began, and where the engine's clock stood then. A platform
     /// that times its animations by the engine's clock while it is held goes
     /// by where they stood then.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub fn hold(&self) -> Option<Hold> {
         *self.hold.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// How the holds of the app's manual clock that ended since a platform
     /// last took one ended ([`Model::clock_held`]): given once, to what goes
-    /// on from where the engine's clock stood then (the Windows surface, for
+    /// on from where the engine's clock stood then (the Windows, Linux and macOS surfaces, for
     /// the animations it times by the held clock).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub fn take_release(&self) -> Option<Release> {
         self.released
             .lock()
@@ -757,7 +761,7 @@ impl Model {
     /// the animations stood ([`Release::by`]), while no platform has taken
     /// them yet ([`Model::take_release`]): for one that is held again
     /// already, whose clock is not read without a hold on in between.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub fn release_by(&self) -> f64 {
         self.released
             .lock()
@@ -770,14 +774,14 @@ impl Model {
     /// platform that times its animations by the engine's clock does so
     /// meanwhile ([`Model::clock`]), and what waits for an animation to end
     /// does not, as the clock stands until the test moves it.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub fn clock_held(&self) -> bool {
         self.clock_held.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The app's manual clock ([`Model::clock_held`]), once the test set the
     /// app up.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub fn clock(&self) -> Option<nsh_core::time::Clock> {
         self.setup
             .lock()
@@ -868,6 +872,10 @@ pub struct Activity {
     pub batches: u64,
     /// How long ago the last one was (`None`: none yet).
     pub since_last: Option<Duration>,
+    /// The batches applied before the running app's engine was set up:
+    /// those of an app it replaced. A scene asked through the host
+    /// ([`RemoteScene`]: the web) does not know them and gives 0.
+    pub batches_before_app: u64,
 }
 
 /// Waits until `engine` ran what was sent to it before this call (an
@@ -930,8 +938,9 @@ pub trait Scene: Send + Sync {
     fn long_press_delay(&self, id: NodeId) -> Result<Option<f32>, String>;
     /// Whether scroll view `id` scrolls horizontally.
     fn horizontal(&self, id: NodeId) -> Result<bool, String>;
-    /// The texts on screen, in order.
-    fn texts(&self) -> Result<Vec<String>, String>;
+    /// The texts on screen, in order; with a selector, the text each view
+    /// it matches shows ([`Screen::match_texts`]).
+    fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String>;
     /// How many views `selector` matches.
     fn count(&self, selector: &str) -> Result<usize, String>;
     /// Whether a view matches `selector`.
@@ -1110,6 +1119,7 @@ impl Scene for Model {
         Ok(Activity {
             batches: state.batches,
             since_last: state.last.map(|t| t.elapsed()),
+            batches_before_app: state.started_at,
         })
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1172,14 +1182,17 @@ impl Scene for Model {
     fn horizontal(&self, id: NodeId) -> Result<bool, String> {
         Ok(self.lock().screen.scroll(id).is_some_and(|s| s.horizontal))
     }
-    fn texts(&self) -> Result<Vec<String>, String> {
-        Ok(self
-            .lock()
-            .screen
-            .texts()
-            .into_iter()
-            .map(str::to_owned)
-            .collect())
+    fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String> {
+        let model = self.lock();
+        match selector {
+            Some(selector) => model.screen.match_texts(selector),
+            None => Ok(model
+                .screen
+                .texts()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()),
+        }
     }
     fn count(&self, selector: &str) -> Result<usize, String> {
         self.lock().screen.count(selector)
@@ -1291,7 +1304,7 @@ impl Scene for Model {
         let setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         setup.as_ref().is_some_and(|s| s.clock.is_some())
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn clock_held(&self) -> bool {
         Model::clock_held(self)
     }
@@ -1422,7 +1435,7 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
     use serde_json::{Value, to_value};
     let json = |r: Result<Value, serde_json::Error>| r.map_err(|e| e.to_string());
     Some(match step {
-        TestStep::Texts => model.texts().map(Value::from),
+        TestStep::Texts { selector } => model.texts(selector.as_deref()).map(Value::from),
         TestStep::Count { selector } => model.count(selector).map(Value::from),
         TestStep::Shows { selector } => model.matches(selector).map(Value::from),
         TestStep::Enabled { selector } => model.enabled(selector).map(Value::from),
@@ -1582,6 +1595,7 @@ impl Scene for RemoteScene {
                 Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
                     .unwrap_or(crate::duration::LONGEST_WAIT)
             }),
+            batches_before_app: 0,
         })
     }
     fn take_errors(&self) -> Result<Vec<String>, String> {
@@ -1606,8 +1620,10 @@ impl Scene for RemoteScene {
     fn horizontal(&self, id: NodeId) -> Result<bool, String> {
         self.query(SceneQuery::Horizontal { id })
     }
-    fn texts(&self) -> Result<Vec<String>, String> {
-        self.get(TestStep::Texts)
+    fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String> {
+        self.get(TestStep::Texts {
+            selector: selector.map(Into::into),
+        })
     }
     fn count(&self, selector: &str) -> Result<usize, String> {
         self.get(TestStep::Count {
@@ -1874,26 +1890,32 @@ pub trait Native: Send + Sync {
     fn mouse(&self) -> bool {
         false
     }
+    /// A mouse can be plugged in here although fingers scroll and drag
+    /// (Android, whose tablets and Chromebooks take one): [`Native::hover`]
+    /// moves it. The desktops and the web answer as [`Native::mouse`].
+    fn plugs_mouse(&self) -> bool {
+        self.mouse()
+    }
     /// Moves the mouse to `at`, without a button: what is under it is
-    /// hovered. Only asked when the platform has a mouse
-    /// ([`Native::mouse`]).
+    /// hovered. Only asked when a mouse can be here ([`Native::plugs_mouse`]).
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
         Err("this platform has no mouse".into())
     }
     /// Turns a mouse wheel at `at` by `delta` points (positive: content moves
     /// up / left, as DOM's `deltaY`/`deltaX`), carrying any held modifier
-    /// keys ([`Native::hold_keys`]). Only asked when the platform has a mouse
-    /// ([`Native::mouse`]).
+    /// keys ([`Native::hold_keys`]). Only asked when a mouse can be here
+    /// ([`Native::plugs_mouse`]).
     fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
         let _ = (at, delta);
         Err(crate::failure::unsupported_here(
             "wheel",
-            "it runs headless and on Windows for now",
+            "it runs headless, on Windows and on Android for now",
         ))
     }
     /// The mouse's secondary button pressed and released at `at` (a
-    /// context menu). Only asked when the platform has a mouse.
+    /// context menu). Only asked when a mouse can be here
+    /// ([`Native::plugs_mouse`]).
     fn right_click(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
         Err("this platform has no mouse".into())
@@ -2568,7 +2590,7 @@ impl Agent {
                 }
                 done(self.check())
             }
-            TestStep::Texts => Ok(Value::from(self.scene.texts()?)),
+            TestStep::Texts { selector } => Ok(Value::from(self.scene.texts(selector.as_deref())?)),
             TestStep::Count { selector } => {
                 let count = self.scene.count(&selector)?;
                 let count = if count == 0 && self.system_control(&selector).is_some() {
@@ -2699,7 +2721,9 @@ impl Agent {
             }
             TestStep::Scene { query } => self.scene_query(query),
             // A step a newer nsh-dev added: this host does not know it yet.
-            step => Err(format!("this host does not support the step {step:?}; update nsh")),
+            step => Err(format!(
+                "this host does not support the step {step:?}; update nsh"
+            )),
         }
     }
 
@@ -2805,11 +2829,14 @@ impl Agent {
         }
     }
 
-    /// Waits for the first render, `timeout` at most, then until the app
-    /// is quiet.
+    /// Waits for the first render of the app the last build loaded (not
+    /// the one it replaced), `timeout` at most, then until the app is quiet.
     fn ready(&self, timeout: Duration) -> Result<(), String> {
-        self.scene.wait_for_batch(0, timeout);
-        let rendered = self.scene.activity()?.batches > 0;
+        // The app the last build loaded: not the one it replaced, whose
+        // batches came before.
+        let before = self.scene.activity()?.batches_before_app;
+        self.scene.wait_for_batch(before, timeout);
+        let rendered = self.scene.activity()?.batches > before;
         self.check()?;
         if !rendered {
             return Err(crate::failure::rendered_nothing(timeout));
@@ -3490,10 +3517,10 @@ impl Agent {
     }
 
     fn right_click(&self, selector: &str) -> Result<(), String> {
-        if !self.native.mouse() {
+        if !self.native.plugs_mouse() {
             return Err(
                 "this platform has no mouse to right-click with: run the test headless \
-                        as a desktop (`platform`), or on a desktop or the web"
+                        as a desktop (`platform`), or on a desktop, Android or the web"
                     .into(),
             );
         }
@@ -3550,10 +3577,10 @@ impl Agent {
     }
 
     fn hover(&self, selector: &str) -> Result<(), String> {
-        if !self.native.mouse() {
+        if !self.native.plugs_mouse() {
             return Err(
                 "this platform has no mouse to hover with: run the test headless as a \
-                        desktop (`platform`), or on a desktop or the web"
+                        desktop (`platform`), or on a desktop, Android or the web"
                     .into(),
             );
         }
@@ -3563,10 +3590,10 @@ impl Agent {
     }
 
     fn wheel(&self, selector: &str, delta: Point<Points>) -> Result<(), String> {
-        if !self.native.mouse() {
+        if !self.native.plugs_mouse() {
             return Err(
                 "this platform has no mouse to turn a wheel with: run the test headless as a \
-                 desktop (`platform`), or on Windows"
+                 desktop (`platform`), or on Windows or Android"
                     .into(),
             );
         }
@@ -3799,7 +3826,7 @@ impl Agent {
     }
 
     fn on_screen(&self) -> String {
-        let texts = self.scene.texts().unwrap_or_default();
+        let texts = self.scene.texts(None).unwrap_or_default();
         format!(
             "on screen: [{}]",
             crate::failure::screen_texts(&texts, Some(crate::failure::SCREEN_TEXT_LIMIT))
@@ -3830,7 +3857,7 @@ mod tests {
     /// A pause while the clock is held already changes nothing: the hold
     /// stands from when and where it began, so the real time between the two
     /// pauses reaches no animation.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_pause_while_the_clock_is_held_already_changes_nothing() {
         let model = Model::default();
@@ -3878,7 +3905,7 @@ mod tests {
     /// A hold that begins before a platform's frame took how the one before
     /// it ended keeps that end: the real time of the first hold never reaches
     /// the animations, as a jump.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_hold_begun_before_the_last_one_s_end_is_taken_keeps_it() {
         let model = Model::default();
@@ -4809,14 +4836,14 @@ mod tests {
         let (old, batch) = first(&model);
         model.apply(&batch);
         model.engine_started(old.control());
-        assert!(model.texts().unwrap().contains(&"Count: 0".to_owned()));
+        assert!(model.texts(None).unwrap().contains(&"Count: 0".to_owned()));
         // The app reloads: the next engine's first batch comes before it
         // started, as on the web.
         model.set_up_engine(&mut config);
         let (new, batch) = first(&model);
         model.apply(&batch);
         model.engine_started(new.control());
-        let texts = model.texts().unwrap();
+        let texts = model.texts(None).unwrap();
         assert_eq!(
             texts.iter().filter(|t| *t == "Count: 0").count(),
             1,
@@ -4970,6 +4997,42 @@ mod tests {
     }
 
     #[test]
+    fn ready_waits_for_the_app_a_new_build_loads() {
+        let model = Arc::new(Model::default());
+        let start = |model: &Arc<Model>| {
+            let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+            model.set_up_engine(&mut config);
+            let (engine, batches) = crate::start(config).unwrap();
+            let feeding = model.clone();
+            std::thread::spawn(move || {
+                while let Ok(batch) = batches.recv() {
+                    feeding.apply(&batch);
+                }
+            });
+            engine
+        };
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(SystemDrawn(Arc::new(Mutex::new(Vec::new())))),
+        );
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        let first = start(&model);
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        drop(first);
+        // A build loaded: its engine is set up, and has drawn nothing yet.
+        let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+        model.set_up_engine(&mut config);
+        assert!(matches!(
+            agent.take(TestStep::Ready { timeout_ms: 200 }),
+            StepOutcome::Failed { .. }
+        ));
+        let _second = start(&model);
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+    }
+
+    #[test]
     fn the_agent_presses_and_chooses_from_what_the_platform_draws() {
         let (engine, batches) =
             crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
@@ -5093,7 +5156,7 @@ mod tests {
         };
         assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
         assert_eq!(
-            agent.take(TestStep::Texts),
+            agent.take(TestStep::Texts { selector: None }),
             StepOutcome::Done {
                 value: serde_json::json!(["Count: 0", "Add"])
             }
@@ -5200,6 +5263,111 @@ mod tests {
             );
         }
         assert!(did.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_and_remote_scenes_read_the_text_each_match_shows() {
+        use nsh_core::{MountItem, ViewKind, ViewProps};
+        let model = Arc::new(Model::default());
+        let frame = |id, y| MountItem::Frame {
+            id,
+            frame: Bounds::new(point(px(0.0), px(y)), size(px(200.0), px(20.0))),
+        };
+        let row = |id| MountItem::ViewProps {
+            id,
+            props: Box::new(ViewProps {
+                test_id: Some("row".into()),
+                ..ViewProps::default()
+            }),
+        };
+        let text = |id, text: &str| MountItem::Text {
+            id,
+            text: Arc::new(nsh_core::AttributedText {
+                text: text.into(),
+                ..Default::default()
+            }),
+            layout: nsh_core::TextLayout(Arc::new(())),
+            content: Bounds::default(),
+        };
+        let hidden = nsh_core::ViewStyle {
+            hidden: true,
+            ..Default::default()
+        };
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        // Row 2 holds "One " and, hidden, " two"; row 6 holds nothing.
+        model.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Create {
+                    id: 4,
+                    kind: ViewKind::View,
+                },
+                MountItem::Create {
+                    id: 5,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Create {
+                    id: 6,
+                    kind: ViewKind::View,
+                },
+                frame(2, 0.0),
+                frame(3, 0.0),
+                frame(4, 0.0),
+                frame(5, 0.0),
+                frame(6, 40.0),
+                row(2),
+                row(6),
+                text(3, "One "),
+                text(5, " two"),
+                MountItem::ViewStyle {
+                    id: 4,
+                    style: Box::new(hidden),
+                },
+                insert(1, 2),
+                insert(2, 3),
+                insert(2, 4),
+                insert(4, 5),
+                insert(1, 6),
+            ],
+        });
+        let remote_model = model.clone();
+        let remote = Arc::new(RemoteScene::new(move |step| {
+            answer(&remote_model, &step).unwrap()
+        }));
+        for scene in [model as Arc<dyn Scene>, remote] {
+            let agent = Agent::new(
+                scene,
+                Box::new(Field {
+                    did: Arc::default(),
+                    focused: Mutex::new(false),
+                }),
+            );
+            // Without a selector, the texts on screen; with one, what each
+            // match shows, the hidden text left out.
+            for (selector, texts) in [
+                (None, serde_json::json!(["One "])),
+                (Some("id:row"), serde_json::json!(["One ", ""])),
+                (Some("id:none"), serde_json::json!([])),
+            ] {
+                assert_eq!(
+                    agent.take(TestStep::Texts {
+                        selector: selector.map(Into::into)
+                    }),
+                    StepOutcome::Done { value: texts }
+                );
+            }
+        }
     }
 
     #[test]
@@ -5429,8 +5597,8 @@ mod tests {
         fn horizontal(&self, id: NodeId) -> Result<bool, String> {
             self.inner.horizontal(id)
         }
-        fn texts(&self) -> Result<Vec<String>, String> {
-            self.inner.texts()
+        fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String> {
+            self.inner.texts(selector)
         }
         fn count(&self, selector: &str) -> Result<usize, String> {
             self.inner.count(selector)
@@ -5570,7 +5738,7 @@ mod tests {
             assert_eq!(scene.take_waits(), 0);
         }
         assert_eq!(
-            agent.take(TestStep::Texts),
+            agent.take(TestStep::Texts { selector: None }),
             StepOutcome::Done {
                 value: serde_json::json!(["Count: 10", "Add"])
             }
@@ -5655,6 +5823,7 @@ mod tests {
         let quiet = Activity {
             batches: 5,
             since_last: Some(QUIET),
+            batches_before_app: 0,
         };
         assert!(is_still(Some(5), quiet, false));
 
@@ -5667,6 +5836,7 @@ mod tests {
             Activity {
                 batches: 6,
                 since_last: Some(QUIET),
+                batches_before_app: 0,
             },
             false,
         ));
@@ -5677,6 +5847,7 @@ mod tests {
             Activity {
                 batches: 5,
                 since_last: Some(QUIET.saturating_sub(Duration::from_millis(1))),
+                batches_before_app: 0,
             },
             false,
         ));
@@ -5685,6 +5856,7 @@ mod tests {
             Activity {
                 batches: 5,
                 since_last: None,
+                batches_before_app: 0,
             },
             false,
         ));
@@ -5799,7 +5971,7 @@ mod tests {
             ok
         );
         assert_eq!(
-            agent.take(TestStep::Texts),
+            agent.take(TestStep::Texts { selector: None }),
             StepOutcome::Done {
                 value: serde_json::json!(["Count: 1", "Add"])
             }
@@ -5848,7 +6020,7 @@ mod tests {
         );
         assert_eq!(*lost.lock().unwrap(), 0);
         assert_eq!(
-            agent.take(TestStep::Texts),
+            agent.take(TestStep::Texts { selector: None }),
             StepOutcome::Done {
                 value: serde_json::json!(["Count: 1", "Add"])
             }
@@ -6691,7 +6863,7 @@ mod tests {
             StepOutcome::Failed {
                 message: crate::failure::unsupported_here(
                     "wheel",
-                    "it runs headless and on Windows for now",
+                    "it runs headless, on Windows and on Android for now",
                 ),
             }
         );
@@ -7001,7 +7173,7 @@ mod tests {
             ok
         );
         assert_eq!(agent.take(TestStep::PendingPick), ok);
-        let StepOutcome::Done { value } = agent.take(TestStep::Texts) else {
+        let StepOutcome::Done { value } = agent.take(TestStep::Texts { selector: None }) else {
             panic!("texts failed");
         };
         let texts: Vec<String> = serde_json::from_value(value).unwrap();
@@ -7037,7 +7209,7 @@ mod tests {
             }),
             ok
         );
-        let StepOutcome::Done { value } = agent.take(TestStep::Texts) else {
+        let StepOutcome::Done { value } = agent.take(TestStep::Texts { selector: None }) else {
             panic!("texts failed");
         };
         let texts: Vec<String> = serde_json::from_value(value).unwrap();
@@ -7056,7 +7228,7 @@ mod tests {
             ok
         );
         assert_eq!(agent.take(TestStep::AnswerPick { files: Vec::new() }), ok);
-        let StepOutcome::Done { value } = agent.take(TestStep::Texts) else {
+        let StepOutcome::Done { value } = agent.take(TestStep::Texts { selector: None }) else {
             panic!("texts failed");
         };
         let texts: Vec<String> = serde_json::from_value(value).unwrap();

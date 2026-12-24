@@ -17,8 +17,8 @@
 //!   With one value the input shows its title, selected while it gets the
 //!   focus, so typing replaces it.
 //!   Tab or Shift+Tab while the list is open closes it with `"focus"`, and
-//!   the focus moves on as the key moves it (as `Select`'s). The list is as
-//!   wide as the root.
+//!   the focus moves on as the key moves it (as `Select`'s). The list is at
+//!   least as wide as the root, and as wide as its widest item.
 //!
 //! - **The value is a list** (`value: string[]`). With `multiple`, a
 //!   choice toggles the item in it and the list stays open; without, it
@@ -31,7 +31,8 @@
 //!   `onQueryChange({ query })` (`gpui-component`'s `query` / `set_query`);
 //!   each opening starts from `defaultQuery`, else empty. With
 //!   `filterable={false}` the app answers it itself (`items`, `loading`).
-//! - **A footer** (`footer`) shows below the rows.
+//! - **A header** (`header`) shows above the rows, **a footer** (`footer`)
+//!   below them.
 
 use std::rc::Rc;
 
@@ -73,9 +74,9 @@ pub struct ComboboxProps {
     /// What the input shows while it is empty.
     pub placeholder: Prop<Option<SharedString>>,
     /// The query (controlled): what the user typed in the input, which
-    /// filters the items by title (ignoring case; `empty` shows while none
-    /// matches). The app owns it and sets the one `onQueryChange` reports.
-    /// Without it the input keeps its own.
+    /// filters the items by title and keywords (ignoring case; `empty`
+    /// shows while none matches). The app owns it and sets the one
+    /// `onQueryChange` reports. Without it the input keeps its own.
     pub query: Prop<Option<SharedString>>,
     /// The query each opening starts with, while `query` is not set.
     pub default_query: Prop<Option<SharedString>>,
@@ -234,6 +235,11 @@ pub struct ComboboxProps {
     pub prefix: Prop<Option<Slot>>,
     /// Content after the trigger button (`gpui-component`'s `suffix`).
     pub suffix: Prop<Option<Slot>>,
+    /// What the popup (the sheet on touch screens) shows above the rows: a
+    /// title. It stays in place while the rows scroll, and its element is
+    /// the app's, styled by its own classes. The keyboard stays with the
+    /// input and the list (Tab closes it), so it holds no controls.
+    pub header: Prop<Option<Slot>>,
     /// What the list shows while no item does (a search that matches
     /// nothing, no items; not while `loading`).
     pub empty: Prop<Option<Slot>>,
@@ -277,6 +283,11 @@ pub enum ComboboxEvent {
     /// The user tried to close the list without a choice that closes it
     /// (Escape or back, a press outside or on the backdrop).
     Cancel,
+    /// As a popup: the popup was placed: the side it went on (the other
+    /// side of `placement` when only that one had room), its frame in the
+    /// root view and the room on that side.
+    #[args(placement, bounds, available)]
+    Position(Placement, Bounds<Points>, Size<Points>),
 }
 
 /// The value, the app's when it sets one, else the combobox's own.
@@ -364,8 +375,8 @@ enum Opening {
 /// the focused input for text editing. Return or a press choose (with
 /// `multiple`, toggle and stay open), Cmd+Return confirms and closes,
 /// Escape, back and a press outside close it; with `cleanable` a button
-/// after the input clears the value, and `footer` shows below the rows. The value
-/// is `value` and `onChange` (or the combobox's own, from `defaultValue`),
+/// after the input clears the value; `header` shows above the rows and
+/// `footer` below them. The value is `value` and `onChange` (or the combobox's own, from `defaultValue`),
 /// `onConfirm` tells it as the list closes. With `filterable={false}` the
 /// app answers the query itself (`items`, `loading`). It looks like nothing:
 /// the app styles every part or draws the rows (`renderItem`, `renderGroup`).
@@ -666,6 +677,9 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                 field.focus_back(popup);
             }
         }),
+        position: Rc::new(move |p: &OverlayPosition| {
+            cx.emit(ComboboxEvent::Position(p.placement, p.bounds, p.available));
+        }),
     };
     let parts = Parts {
         frame: DropdownFrame {
@@ -693,6 +707,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         item_style: props.item_style,
         group_class: props.group_class,
         group_style: props.group_style,
+        header: props.header,
         search: None,
         render_item: props.render_item,
         render_group: props.render_group,

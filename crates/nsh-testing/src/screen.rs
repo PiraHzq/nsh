@@ -13,11 +13,12 @@ use std::{
 };
 
 use nsh_core::{
-    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EventKind,
-    EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch,
-    MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, StickyCell,
-    ViewKind,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EdgeInsets,
+    EventKind, EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation,
+    MountBatch, MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size,
+    StickyCell, ViewKind,
     element::{ClipboardItem, PropEnum},
+    input::{HitArea, hit_area},
     keymap::Keystroke,
 };
 
@@ -48,9 +49,9 @@ fn char_starts(text: &str, want: &TextMatch) -> Vec<u32> {
     ranges.into_iter().map(|at| utf16_at(text, at)).collect()
 }
 
-/// The ids the model gives a canvas's nodes ([`nsh_core::canvas::CanvasNode`]),
-/// counting down from the top of the id space, where the core and JS
-/// never reach.
+/// The ids the model gives the views it makes itself (a canvas's nodes,
+/// [`nsh_core::canvas::CanvasNode`]; a system bar's titles), counting down
+/// from the top of the id space, where the core and JS never reach.
 const FIRST_CANVAS_NODE: NodeId = NodeId::MAX;
 
 /// Whether view `v` shows a text `want` matches: its own, or an input's
@@ -191,6 +192,12 @@ pub struct Screen {
     closed: HashSet<NodeId>,
     /// Modals presented since the last call (`onShow`).
     presented: Vec<NodeId>,
+    /// The modals in the tree, the last one presented on top
+    /// ([`Screen::modals_among`]).
+    modal_order: Vec<NodeId>,
+    /// The modals that left the tree with a view around them: presented
+    /// again when it comes back.
+    gone_modals: Vec<NodeId>,
     /// The dialogs shown, in order, and how many were answered.
     dialogs: Vec<AlertDialogRequest>,
     answered: usize,
@@ -266,7 +273,8 @@ pub struct Screen {
     /// minimized): its views are not found, those of the windows of the
     /// app's own are.
     main_hidden: bool,
-    /// The id the next canvas node gets.
+    /// The id the next view the model makes gets (a canvas node, a system
+    /// bar's title).
     next_canvas_node: NodeId,
     /// The bar the platform draws over its stacks' screens (iOS, Android),
     /// whose header items the model places as it does; `None` where NSH
@@ -279,6 +287,9 @@ pub struct Screen {
     native_header: Option<bool>,
     /// The header items of each screen, from its options.
     headers: HashMap<NodeId, ScreenHeader>,
+    /// Under a system bar: the text the bar shows as each screen's title
+    /// (its `title`, without a title item), a view of the model's own.
+    system_titles: HashMap<NodeId, NodeId>,
     /// Without a system bar: the `header` item of each screen, from its
     /// options. The platforms show that item alone, so its leading,
     /// trailing and title items are not on screen ([`Screen::unplaced`]).
@@ -388,6 +399,10 @@ struct View {
     /// soft-wrapped line's later parts): a copy joins them with nothing
     /// between.
     continues_text: bool,
+    /// Every line a selectable view shows (`ViewProps::selection_document`).
+    selection_document: Option<nsh_core::selection::SelectionDocument>,
+    /// The line of it a text shows (`ViewProps::document_line`).
+    document_line: Option<u32>,
     /// The interaction states it tracks (`TrackStates`: pressed, hovered).
     tracked: u16,
     /// The interaction states it is in (of those it tracks).
@@ -404,7 +419,7 @@ struct View {
     /// bottom left).
     corners: [Points; 4],
     /// `clipPath`: outside it, neither it nor what it holds is hit.
-    clip_path: Option<nsh_core::ClipInset>,
+    clip_path: Option<nsh_core::ClipPath>,
     /// Its `transform` and `transformOrigin`: where it is drawn, and so
     /// where a pointer finds it, unlike its frame.
     transform: nsh_core::Transform,
@@ -435,6 +450,8 @@ struct View {
     text_content: Bounds<Points>,
     /// Which touches it and its subtree receive (`pointerEvents`).
     pointer_events: PointerEvents,
+    /// How far around its bounds it takes touches (`hitSlop`).
+    hit_slop: EdgeInsets,
     /// Its children are read in screen order along this axis (a list in
     /// its parent's viewport, `ViewProps::screen_order`).
     screen_order: Option<nsh_core::geometry::Axis>,
@@ -445,6 +462,10 @@ struct View {
     canvas_node: bool,
     /// The registered native component the view hosts (`native()`).
     native: Option<NativeComponent>,
+    /// The commands the view's native component received since it mounted
+    /// (`app.nativeCommands`).
+    #[cfg(any(test, feature = "js"))]
+    native_commands: Vec<NativeCommand>,
 }
 
 /// A registered native component a view hosts, as the app last set it
@@ -455,6 +476,15 @@ pub struct NativeComponent {
     pub name: Arc<str>,
     /// Its props, by name.
     pub props: BTreeMap<Arc<str>, nsh_core::JsonValue>,
+}
+
+/// A command a registered native component was sent (`ref.command`), for
+/// `app.nativeCommands`.
+#[cfg(any(test, feature = "js"))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NativeCommand {
+    pub(crate) name: Arc<str>,
+    pub(crate) args: nsh_core::JsonValue,
 }
 
 /// A view's style as the app set it ([`Screen::view_style`]).
@@ -834,6 +864,7 @@ impl Screen {
                 if self.kind(*child) == Some(ViewKind::Modal) {
                     self.presented.push(*child);
                 }
+                self.present_modals(*child);
             }
             MountItem::Remove { id } => {
                 self.taken_out(*id);
@@ -846,6 +877,7 @@ impl Screen {
                 self.taken_out(*id);
                 self.drop_spans(*id);
                 self.canvas(*id, &[]);
+                self.system_title(*id, None);
                 self.detach(*id);
                 self.nodes.remove(id);
                 self.children.remove(id);
@@ -865,12 +897,21 @@ impl Screen {
             },
             MountItem::ScreenConfig { id, config } => {
                 self.nodes.entry(*id).or_default().prevent_back = config.prevent_back;
+                // The bar shows the `title` itself where no title item
+                // stands in for it (`headerTitle`), and none while hidden.
+                let system_title = self.system_title(
+                    *id,
+                    config
+                        .title
+                        .as_deref()
+                        .filter(|_| config.header_visible && config.title_view.is_none()),
+                );
                 self.headers.insert(
                     *id,
                     ScreenHeader {
                         left: config.left,
                         right: config.right,
-                        title: config.title_view,
+                        title: config.title_view.or(system_title),
                         header_view: config.header_view,
                         header_visible: config.header_visible,
                         height: config.header_height,
@@ -900,7 +941,7 @@ impl Screen {
                 let c = style.corner_radius;
                 view.corners = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
                     .map(|r| r.unwrap_or(style.border_radius));
-                view.clip_path = style.clip_path().copied();
+                view.clip_path = style.clip_path().cloned();
                 view.transform = style.transform;
                 view.transform_origin = style.transform_origin;
                 view.opacity = Some(style.opacity);
@@ -943,8 +984,12 @@ impl Screen {
                 view.long_press_delay = props.long_press_delay;
                 view.selectable_view = props.selectable_view;
                 view.continues_text = props.continues_text;
+                view.selection_document
+                    .clone_from(&props.selection_document);
+                view.document_line = props.document_line;
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
+                view.hit_slop = props.hit_slop;
                 view.screen_order = props.screen_order;
                 view.beyond_root = props.beyond_root;
             }
@@ -1049,6 +1094,17 @@ impl Screen {
             MountItem::Command { id, command } => {
                 self.command(*id, command);
                 self.commands.push((*id, command.clone()));
+                #[cfg(any(test, feature = "js"))]
+                if let Command::Native { name, args } = command
+                    && self.in_window(*id)
+                    && let Some(view) = self.nodes.get_mut(id)
+                    && view.native.is_some()
+                {
+                    view.native_commands.push(NativeCommand {
+                        name: name.clone(),
+                        args: args.clone(),
+                    });
+                }
             }
             _ => {}
         }
@@ -1093,6 +1149,46 @@ impl Screen {
             .or_default()
             .extend(ids.iter().copied());
         self.canvas_nodes.insert(id, ids);
+    }
+
+    /// The text a system bar shows as screen `id`'s title: `title` under a
+    /// system bar (iOS, Android), as a view of the model's own the bar
+    /// places ([`Screen::place_header`]); none without a bar (or with it
+    /// hidden) or a title. iOS's navigation bar marks its title a header;
+    /// Android's toolbar shows it as plain text.
+    fn system_title(&mut self, id: NodeId, title: Option<&str>) -> Option<NodeId> {
+        let (Some(bar), Some(title)) = (self.system_bar, title) else {
+            if let Some(old) = self.system_titles.remove(&id) {
+                self.detach(old);
+                self.nodes.remove(&old);
+            }
+            return None;
+        };
+        let node = match self.system_titles.get(&id) {
+            Some(node) => *node,
+            None => {
+                if self.next_canvas_node == 0 {
+                    self.next_canvas_node = FIRST_CANVAS_NODE;
+                }
+                let node = self.next_canvas_node;
+                self.next_canvas_node -= 1;
+                // First among the screen's views: the bar comes before the
+                // content in reading order, and under it.
+                self.children.entry(id).or_default().insert(0, node);
+                self.system_titles.insert(id, node);
+                node
+            }
+        };
+        let view = self.nodes.entry(node).or_default();
+        view.kind = Some(ViewKind::Text);
+        view.parent = Some(id);
+        view.text = Some(title.to_owned());
+        view.role = if bar.toolbar {
+            AccessibilityRole::None
+        } else {
+            AccessibilityRole::Header
+        };
+        Some(node)
     }
 
     /// What a platform view does with `command`, as far as the model
@@ -1164,7 +1260,9 @@ impl Screen {
                 self.js_grants.push(*block);
             }
             Command::ClearJsResponder => self.js_block = false,
-            Command::Focus if self.input(id).is_some() && !self.in_disabled_view(id) => {
+            Command::Focus | Command::FocusInPlace
+                if self.input(id).is_some() && !self.in_disabled_view(id) =>
+            {
                 self.focused = Some(id)
             }
             Command::Blur if id == ROOT || self.focused == Some(id) => self.focused = None,
@@ -1406,6 +1504,21 @@ impl Screen {
         Ok(self.nodes.get(&id).and_then(|v| v.native.clone()))
     }
 
+    /// The commands the registered native component the view `selector`
+    /// names was sent (`ref.command`) since it mounted, in order. `None`
+    /// when no view matches; an error when several do or the view hosts
+    /// none.
+    #[cfg(any(test, feature = "js"))]
+    pub(crate) fn native_commands(
+        &self,
+        selector: &str,
+    ) -> Result<Option<Vec<NativeCommand>>, String> {
+        let Some(id) = self.native_view(selector)? else {
+            return Ok(None);
+        };
+        Ok(self.nodes.get(&id).map(|v| v.native_commands.clone()))
+    }
+
     /// The view `selector` names, which hosts a native component.
     pub(crate) fn native_view(&self, selector: &str) -> Result<Option<NodeId>, String> {
         let parsed = Selector::parse(selector)?;
@@ -1554,6 +1667,12 @@ impl Screen {
     /// on (a JS cycle keeps it until a collection) while its component is
     /// gone, whose handlers must not run.
     fn taken_out(&mut self, id: NodeId) {
+        let (gone, shown): (Vec<_>, Vec<_>) = std::mem::take(&mut self.modal_order)
+            .into_iter()
+            .partition(|&m| self.within(m, id));
+        self.modal_order = shown;
+        self.gone_modals.extend(gone);
+        self.gone_modals.retain(|m| *m != id);
         let mut hovered = std::mem::take(&mut self.hovered);
         hovered.retain(|&v| {
             let inside = self.within(v, id);
@@ -1570,6 +1689,20 @@ impl Screen {
             self.key_focus = None;
             self.clear_state(key, nsh_core::tailwind::state::FOCUSED);
         }
+        #[cfg(any(test, feature = "js"))]
+        if self.children.contains_key(&id) {
+            let mut stack = vec![id];
+            while let Some(node) = stack.pop() {
+                if let Some(view) = self.nodes.get_mut(&node) {
+                    view.native_commands.clear();
+                }
+                if let Some(children) = self.children.get(&node) {
+                    stack.extend(children.iter().copied());
+                }
+            }
+        } else if let Some(view) = self.nodes.get_mut(&id) {
+            view.native_commands.clear();
+        }
     }
 
     fn clear_state(&mut self, id: NodeId, bit: u16) {
@@ -1584,6 +1717,33 @@ impl Screen {
         let mut restated = std::mem::take(&mut self.restated);
         restated.retain(|(id, _)| self.nodes.contains_key(id));
         restated
+    }
+
+    /// View `id` was inserted: a modal, or the modals that had left with it,
+    /// go over the ones already presented, as on the platforms. A modal that
+    /// only moved in the tree keeps its place.
+    fn present_modals(&mut self, id: NodeId) {
+        if self.kind(id) == Some(ViewKind::Modal) && !self.modal_order.contains(&id) {
+            self.modal_order.push(id);
+        }
+        if !self.gone_modals.is_empty() {
+            let (back, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gone_modals)
+                .into_iter()
+                .partition(|&m| self.within(m, id));
+            self.gone_modals = gone;
+            self.modal_order.extend(back);
+        }
+    }
+
+    /// The modals among `views`, the last one presented (the top one) last,
+    /// wherever they are in the tree. Not the windows of the app's own:
+    /// they are side by side with the main one, not over it.
+    fn modals_among(&self, views: &[NodeId]) -> Vec<NodeId> {
+        self.modal_order
+            .iter()
+            .copied()
+            .filter(|id| !self.is_window(*id) && views.contains(id))
+            .collect()
     }
 
     fn detach(&mut self, id: NodeId) {
@@ -1935,7 +2095,9 @@ impl Screen {
     /// middle of its row: the leading one at its start (after the back
     /// button on Android, instead of it on iOS, as the core budgets the
     /// title's room), the trailing one at its end, the title centered on
-    /// iOS between them, and on Android right after the leading ones.
+    /// iOS between them, and on Android right after the leading ones. The
+    /// bar's own title ([`Screen::system_title`]) takes the room the title
+    /// has: the model measures no text, and the bar fits it there.
     fn place_header(&mut self, bar: SystemBar, screen: NodeId) {
         /// iOS's bar: its inset at either end and after an item, its back
         /// button (inset included) and one of its buttons (the core's
@@ -1955,6 +2117,9 @@ impl Screen {
             return;
         };
         let width = view.frame.size.width.0;
+        // Android's toolbar has no row for a large title: the core gives
+        // the header none there.
+        let large_title = header.large_title && !bar.toolbar;
         // Not its stack's first screen: the bar leads with a back button.
         let back = header.back_visible
             && view
@@ -1964,9 +2129,20 @@ impl Screen {
             let id = id?;
             Some((id, self.nodes.get(&id)?.frame.size))
         };
-        let (left, title, right) = (size(header.left), size(header.title), size(header.right));
+        let system_title = self
+            .system_titles
+            .get(&screen)
+            .copied()
+            .filter(|t| header.title == Some(*t));
+        let (left, right) = (size(header.left), size(header.right));
+        let title = if system_title.is_some() {
+            None
+        } else {
+            size(header.title)
+        };
         let mut places = Vec::with_capacity(3);
-        if bar.toolbar {
+        // The bar's own title: where it starts, and its room's width.
+        let room = if bar.toolbar {
             let mut leading = if back { START_AFTER_UP } else { START };
             if let Some((id, size)) = left {
                 places.push((id, leading, size));
@@ -1975,9 +2151,15 @@ impl Screen {
             if let Some((id, size)) = title {
                 places.push((id, leading, size));
             }
-            if let Some((id, size)) = right {
-                places.push((id, width - END - size.width.0, size));
-            }
+            let trailing = match right {
+                Some((id, size)) => {
+                    let x = width - END - size.width.0;
+                    places.push((id, x, size));
+                    x
+                }
+                None => width - END,
+            };
+            (leading, trailing - leading)
         } else {
             let leading = match left {
                 Some((id, size)) => {
@@ -2002,11 +2184,18 @@ impl Screen {
                 let x = ((width - w) / 2.0).min(trailing - w).max(leading);
                 places.push((id, x, size));
             }
-        }
+            if large_title {
+                // A large title has the row under the bar's, inset at both
+                // ends.
+                (INSET, width - 2.0 * INSET)
+            } else {
+                (leading, trailing - leading)
+            }
+        };
         // The bar's row: the top of the header, below the system UI (a
         // large title's row is under it). A hidden header has no height:
         // its row is above the screen.
-        let row = if header.large_title {
+        let row = if large_title {
             bar.heights.1
         } else {
             bar.heights.0
@@ -2017,6 +2206,20 @@ impl Screen {
                 let y = top + (bar.heights.0.0 - size.height.0) / 2.0;
                 item.frame.origin = Point::new(Points(x), Points(y));
             }
+        }
+        if let Some(id) = system_title
+            && let Some(item) = self.nodes.get_mut(&id)
+        {
+            let (x, w) = room;
+            let (y, h) = if large_title {
+                (top + bar.heights.0.0, bar.heights.1.0 - bar.heights.0.0)
+            } else {
+                (top, bar.heights.0.0)
+            };
+            item.frame = Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(w.max(0.0)), Points(h)),
+            );
         }
     }
 
@@ -2076,11 +2279,7 @@ impl Screen {
     /// without one, the newest modal asks to close.
     pub(crate) fn back_target(&self) -> Back {
         let attached = self.attached();
-        let modal = attached
-            .iter()
-            .rev()
-            .copied()
-            .find(|id| self.kind(*id) == Some(ViewKind::Modal) && !self.is_window(*id));
+        let modal = self.modals_among(&attached).last().copied();
         let can_go_back = |stack: NodeId| {
             let screens = self.screens(stack);
             screens.len() >= 2
@@ -2429,19 +2628,11 @@ impl Screen {
     /// topmost modal's first (the last presented), then the rest.
     fn by_layer(&self) -> Vec<NodeId> {
         let attached = self.shown();
-        // Windows of the app's own are side by side with the main one, not
-        // over it: their views are found in tree order.
-        let modals: Vec<NodeId> = attached
-            .iter()
-            .copied()
-            .filter(|id| self.kind(*id) == Some(ViewKind::Modal) && !self.is_window(*id))
-            .collect();
-        let Some(top) = modals.last() else {
+        let Some(&top) = self.modals_among(&attached).last() else {
             return attached;
         };
-        let (mut first, rest): (Vec<NodeId>, Vec<NodeId>) = attached
-            .into_iter()
-            .partition(|id| *id == *top || self.is_inside(*id, *top));
+        let (mut first, rest): (Vec<NodeId>, Vec<NodeId>) =
+            attached.into_iter().partition(|id| self.within(*id, top));
         first.extend(rest);
         first
     }
@@ -2535,6 +2726,134 @@ impl Screen {
     /// How many views on screen match `selector` ([`Screen::matches`]).
     pub fn count(&self, selector: &str) -> Result<usize, String> {
         Ok(self.resolve(&Selector::parse(selector)?).len())
+    }
+
+    /// The text each view on screen `selector` matches shows, one string
+    /// per match in [`Screen::count`]'s order: the text [`Screen::texts`]
+    /// lists of the view and of the views inside it, joined in that order
+    /// with nothing between. Only what shows is in it, as in `texts()`: a
+    /// view hidden (`visibility: hidden`), clipped away or of no size is
+    /// left out, and so is a text's hidden run. A text's nested texts are
+    /// in its characters, and each of its inline views stands where it is
+    /// in it (`texts()` keeps the inline view's placeholder, U+FFFC, in the
+    /// text and lists the inline view's text after it). Nothing is trimmed
+    /// and no label read; an input's text is [`Screen::input_text`]'s, not
+    /// part of it.
+    pub fn match_texts(&self, selector: &str) -> Result<Vec<String>, String> {
+        let selector = Selector::parse(selector)?;
+        let shown: HashSet<NodeId> = self.shown().into_iter().collect();
+        Ok(self
+            .resolve(&selector)
+            .into_iter()
+            .map(|id| {
+                let mut out = String::new();
+                self.shown_text(id, &shown, &mut out);
+                out
+            })
+            .collect())
+    }
+
+    /// Appends the text `id` and the views inside it show
+    /// ([`Screen::match_texts`]) to `out`; `shown` is [`Screen::shown`].
+    fn shown_text(&self, id: NodeId, shown: &HashSet<NodeId>, out: &mut String) {
+        let Some(view) = self.nodes.get(&id) else {
+            return;
+        };
+        if let Some(span) = &view.span {
+            // Its characters are its text view's.
+            if shown.contains(&id)
+                && let Some(text) = self
+                    .nodes
+                    .get(&span.view)
+                    .and_then(|v| v.attributed.as_deref())
+            {
+                self.shown_run(span.view, text, span.start..span.end, shown, out);
+            }
+            return;
+        }
+        // A text's spans are in its characters, and its first inline views
+        // where its placeholders are.
+        let mut inline = 0;
+        if shown.contains(&id) {
+            match view.attributed.as_deref() {
+                Some(text) => inline = self.shown_run(id, text, 0..u32::MAX, shown, out),
+                None => out.push_str(view.text.as_deref().unwrap_or_default()),
+            }
+        }
+        // In the order `texts()` lists them (a stack's top screen, a
+        // scroll view's content in screen order).
+        for child in self
+            .reading_children(id)
+            .into_iter()
+            .filter(|c| self.nodes.get(c).is_none_or(|v| v.span.is_none()))
+            .skip(inline)
+        {
+            self.shown_text(child, shown, out);
+        }
+    }
+
+    /// The views inside text view `id`, in tree order, without its spans:
+    /// its inline views first, as the core inserts them.
+    fn views_in(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.children
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|c| self.nodes.get(c).is_none_or(|v| v.span.is_none()))
+    }
+
+    /// Appends the characters text view `id` shows of its `text` in UTF-16
+    /// range `range`, as [`nsh_core::AttributedText::visible_text`] gives
+    /// them (no hidden run, nor the empty attachments and glue that pad a
+    /// span), with what its inline view shows in place of each
+    /// attachment's placeholder (its views in order). Returns how many of
+    /// its inline views it took.
+    fn shown_run(
+        &self,
+        id: NodeId,
+        text: &nsh_core::AttributedText,
+        range: std::ops::Range<u32>,
+        shown: &HashSet<NodeId>,
+        out: &mut String,
+    ) -> usize {
+        let inline = |a: &nsh_core::TextAttachment| a.height > Points::ZERO;
+        let mut nth = text
+            .attachments
+            .iter()
+            .filter(|a| a.index < range.start && inline(a))
+            .count();
+        let mut at = 0;
+        for c in text.text.chars() {
+            let here = at;
+            at += c.len_utf16() as u32;
+            if here < range.start {
+                continue;
+            }
+            if here >= range.end {
+                break;
+            }
+            if c == nsh_core::ATTACHMENT_CHAR {
+                match text.attachments.binary_search_by_key(&here, |a| a.index) {
+                    Ok(i) if inline(&text.attachments[i]) => {
+                        // It shows where the model places it, as `texts()`
+                        // lists it.
+                        if let Some(view) = self.views_in(id).nth(nth) {
+                            self.shown_text(view, shown, out);
+                        }
+                        nth += 1;
+                    }
+                    // A span's padding.
+                    Ok(_) => {}
+                    // The character itself, in the app's text.
+                    Err(_) if !text.hidden_at(here) => out.push(c),
+                    Err(_) => {}
+                }
+            } else if !text.hidden_at(here) && !text.is_padding_glue(here, c) {
+                out.push(c);
+            }
+        }
+        nth
     }
 
     /// The commands sent so far, in order, with the view each went to
@@ -2704,6 +3023,20 @@ impl Screen {
     /// (`continuesText`).
     pub(crate) fn continues_text(&self, id: NodeId) -> bool {
         self.nodes.get(&id).is_some_and(|v| v.continues_text)
+    }
+
+    /// Every line selectable view `area` shows, when it mounts only those
+    /// in view (`ViewProps::selection_document`).
+    pub(crate) fn selection_document(
+        &self,
+        area: NodeId,
+    ) -> Option<nsh_core::selection::SelectionDocument> {
+        self.nodes.get(&area)?.selection_document.clone()
+    }
+
+    /// The line of its area's document text view `id` shows.
+    pub(crate) fn document_line(&self, id: NodeId) -> Option<u32> {
+        self.nodes.get(&id)?.document_line
     }
 
     /// The texts of selectable view `area` that take part in its selection,
@@ -3091,11 +3424,11 @@ impl Screen {
         // top: a dialog is over its window wherever its node is in the
         // tree, so the views around that node (a card that clips) take no
         // part in where it is hit.
-        let dialogs = order.iter().rev().copied().filter(|id| {
-            self.kind(*id) == Some(ViewKind::Modal)
-                && !self.is_window(*id)
-                && self.window_of(*id) == window
-        });
+        let dialogs = self
+            .modals_among(&order)
+            .into_iter()
+            .rev()
+            .filter(|id| self.window_of(*id) == window);
         // The root is the platform's, at the root's origin.
         let local = |id: NodeId| match self.nodes.contains_key(&id) {
             true => self.local_point(id, at),
@@ -3119,31 +3452,28 @@ impl Screen {
     /// The view a pointer reaches in `id` (it or a view it holds), the
     /// pointer at `at` in `id`'s own box ([`Screen::local_point`]): each
     /// child takes it past its origin with its transform undone, as the
-    /// platforms hit views where they are drawn.
+    /// platforms hit views where they are drawn, their hit slop included.
     fn hit_in(&self, id: NodeId, at: Point<Points>, attached: &HashSet<NodeId>) -> Option<NodeId> {
         let view = self.nodes.get(&id);
         let receives = view.map_or(PointerEvents::Auto, |v| v.pointer_events);
         if receives == PointerEvents::None || view.is_some_and(|v| v.hidden) || self.unplaced(id) {
             return None;
         }
-        let inside = id == ROOT
-            || self.is_window(id)
-            || view.is_some_and(|v| Bounds::new(Point::default(), v.frame.size).contains(&at));
+        let window = id == ROOT || self.is_window(id);
         // Outside its clip path, neither it nor what it holds.
         if let Some(view) = view
-            && let Some(clip) = view.clip_path
+            && let Some(clip) = &view.clip_path
             && !clip.contains(view.frame.size, at)
         {
             return None;
         }
         // Unclipped children can receive a pointer outside their parent's box.
-        if !inside
-            && (receives == PointerEvents::BoxOnly
-                || view.is_some_and(|v| v.clips || v.scroll.is_some()))
-        {
-            return None;
-        }
+        let area = view.map_or_else(HitArea::default, |v| {
+            let clips = v.clips || v.scroll.is_some();
+            hit_area(at, v.frame.size, v.hit_slop, None, clips, false)
+        });
         if receives != PointerEvents::BoxOnly
+            && (window || area.children)
             && let Some(children) = self.children.get(&id)
         {
             // Header items are in the bar the platform draws over a
@@ -3187,7 +3517,7 @@ impl Screen {
                 }
             }
         }
-        (inside && receives != PointerEvents::BoxNone).then_some(id)
+        ((window || area.in_slop) && receives != PointerEvents::BoxNone).then_some(id)
     }
 
     /// The view a press on the selector's match goes to: it, or its nearest
@@ -3238,6 +3568,30 @@ impl Screen {
     /// controls.
     pub(crate) fn in_disabled_view(&self, id: NodeId) -> bool {
         self.disabled_from(id, Some(self.window_of(id)))
+    }
+
+    /// Whether `id` cannot be seen for its style or one around it: it has no
+    /// area (each view of a `display: none` subtree has an empty frame) or
+    /// is in a `visibility: hidden` view, as the desktops decide it
+    /// (`seen_by_keys` on macOS). Scrolled or clipped away it still can. A
+    /// link in a text is where its text is.
+    pub(crate) fn in_hidden_view(&self, id: NodeId) -> bool {
+        let id = self.span(id).map_or(id, |(text, ..)| text);
+        let Some(view) = self.nodes.get(&id) else {
+            return false;
+        };
+        let size = view.frame.size;
+        if size.width <= Points::ZERO || size.height <= Points::ZERO {
+            return true;
+        }
+        let mut at = Some(id);
+        while let Some(view) = at.and_then(|id| self.nodes.get(&id)) {
+            if view.hidden {
+                return true;
+            }
+            at = view.parent;
+        }
+        false
     }
 
     /// Whether `id` or a view around it, up to `until` (else the root), is
@@ -3476,6 +3830,15 @@ impl Screen {
             }),
             0,
         )
+    }
+
+    /// Whether a press on `target` leaves the text selected elsewhere
+    /// selected ([`nsh_core::input::keeps_selection`]).
+    pub(crate) fn keeps_selection(&self, target: NodeId) -> bool {
+        nsh_core::input::keeps_selection(self.chain(target).into_iter().filter_map(|id| {
+            let view = self.nodes.get(&id)?;
+            Some((view.kind?, view.events, view.focusable))
+        }))
     }
 
     /// Whether `id` is a sticky cell of the scroll view it is in: the
@@ -4086,19 +4449,15 @@ impl Screen {
     /// app's own, else the main window's): the desktops and the web keep
     /// Tab inside it, its views the only stops while it is shown.
     pub(crate) fn focus_scope(&self, window: NodeId) -> Option<NodeId> {
-        self.shown().into_iter().rev().find(|&id| {
-            self.kind(id) == Some(ViewKind::Modal)
-                && !self.is_window(id)
-                && self.window_of(id) == window
-        })
+        self.modals_among(&self.shown())
+            .into_iter()
+            .rev()
+            .find(|&id| self.window_of(id) == window)
     }
 
     /// The newest modal shown over any window (not a window's own root).
     pub(crate) fn newest_modal(&self) -> Option<NodeId> {
-        self.shown()
-            .into_iter()
-            .rev()
-            .find(|&id| self.kind(id) == Some(ViewKind::Modal) && !self.is_window(id))
+        self.modals_among(&self.shown()).last().copied()
     }
 
     /// Whether view `id` is `scope` or inside it.
@@ -4774,6 +5133,44 @@ mod tests {
     }
 
     #[test]
+    fn a_view_takes_a_pointer_in_its_hit_slop() {
+        let mut screen = Screen::default();
+        // 4 under 8, the child of 6: 8 is 4 points below 4, its slop 20.
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::View),
+            create(6, ViewKind::View),
+            create(8, ViewKind::View),
+            frame(2, 0.0, 0.0, 200.0, 200.0),
+            frame(4, 20.0, 20.0, 100.0, 20.0),
+            frame(6, 20.0, 44.0, 100.0, 20.0),
+            frame(8, 0.0, 0.0, 100.0, 20.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(2, 6),
+            insert(6, 8),
+        ]));
+        screen.nodes.get_mut(&8).unwrap().hit_slop = EdgeInsets::all(Points(20.0));
+        let at = |x: f32, y: f32| Point::new(Points(x), Points(y));
+        // Past the parent that holds it, over what is drawn before it.
+        assert_eq!(screen.covering(4, at(70.0, 30.0)), Some(8));
+        assert_eq!(screen.covering(8, at(70.0, 30.0)), None);
+        // Above the slop.
+        assert_eq!(screen.covering(4, at(70.0, 22.0)), None);
+        // A parent that clips cuts the slop, as it cuts what it holds.
+        screen.nodes.get_mut(&6).unwrap().clips = true;
+        assert_eq!(screen.covering(4, at(70.0, 30.0)), None);
+        // A view's own clip path cuts its slop too.
+        let view = screen.nodes.get_mut(&6).unwrap();
+        view.clips = false;
+        view.hit_slop = EdgeInsets::all(Points(20.0));
+        screen.nodes.get_mut(&8).unwrap().hit_slop = EdgeInsets::default();
+        assert_eq!(screen.covering(4, at(70.0, 30.0)), Some(6));
+        screen.nodes.get_mut(&6).unwrap().clip_path = Some(nsh_core::ClipInset::default().into());
+        assert_eq!(screen.covering(4, at(70.0, 30.0)), None);
+    }
+
+    #[test]
     fn covering_ignores_views_inside_or_around_the_target() {
         let mut screen = Screen::default();
         screen.apply(&batch(vec![
@@ -5141,6 +5538,117 @@ mod tests {
             layout: nsh_core::TextLayout(Arc::new(())),
             content: Bounds::default(),
         }
+    }
+
+    fn component(id: NodeId, name: &str) -> MountItem {
+        MountItem::Component {
+            id,
+            name: Arc::from(name),
+        }
+    }
+
+    fn native(id: NodeId, name: &str, args: nsh_core::JsonValue) -> MountItem {
+        MountItem::Command {
+            id,
+            command: Command::Native {
+                name: Arc::from(name),
+                args,
+            },
+        }
+    }
+
+    #[test]
+    fn native_commands_are_read_idempotently_and_dropped_on_removal() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Native),
+            frame(2, 0.0, 0.0, 10.0, 10.0),
+            insert(1, 2),
+            component(2, "acme.toggle"),
+            native(2, "pulse", nsh_core::JsonValue::Null),
+            native(2, "seek", nsh_core::JsonValue::from(3)),
+            // A second native component keeps its own command log.
+            create(3, ViewKind::Native),
+            frame(3, 20.0, 0.0, 10.0, 10.0),
+            insert(1, 3),
+            component(3, "acme.toggle"),
+            native(3, "reset", nsh_core::JsonValue::Null),
+            // A view that hosts no native component keeps none, though the
+            // core sends it commands too.
+            create(4, ViewKind::View),
+            frame(4, 40.0, 0.0, 10.0, 10.0),
+            insert(1, 4),
+            native(4, "pulse", nsh_core::JsonValue::Null),
+        ]));
+        let expected = [
+            NativeCommand {
+                name: Arc::from("pulse"),
+                args: nsh_core::JsonValue::Null,
+            },
+            NativeCommand {
+                name: Arc::from("seek"),
+                args: nsh_core::JsonValue::from(3),
+            },
+        ];
+        assert_eq!(screen.native_commands("view:2").unwrap().unwrap(), expected);
+        assert_eq!(screen.native_commands("view:2").unwrap().unwrap(), expected);
+        assert_eq!(
+            screen.native_commands("view:3").unwrap().unwrap(),
+            [NativeCommand {
+                name: Arc::from("reset"),
+                args: nsh_core::JsonValue::Null,
+            }]
+        );
+        assert!(screen.native_commands("view:40").unwrap().is_none());
+        assert_eq!(
+            screen.native_commands("view:4").unwrap_err(),
+            "`view:4` is not a native component: name the view of a `native()` element"
+        );
+
+        // Removing a parent subtree discards descendant commands, and
+        // commands sent to a detached view are not recorded.
+        screen.apply(&batch(vec![
+            create(10, ViewKind::View),
+            create(11, ViewKind::Native),
+            frame(10, 0.0, 20.0, 20.0, 20.0),
+            frame(11, 0.0, 0.0, 10.0, 10.0),
+            insert(1, 10),
+            insert(10, 11),
+            component(11, "acme.toggle"),
+            native(11, "pulse", nsh_core::JsonValue::Null),
+        ]));
+        assert_eq!(screen.native_commands("view:11").unwrap().unwrap().len(), 1);
+        screen.apply(&batch(vec![
+            MountItem::Remove { id: 10 },
+            native(11, "stale", nsh_core::JsonValue::Null),
+        ]));
+        assert!(screen.native_commands("view:11").unwrap().is_none());
+        // Even if re-inserted before Delete, no pre-removal or detached commands remain.
+        screen.apply(&batch(vec![insert(1, 10)]));
+        assert!(
+            screen
+                .native_commands("view:11")
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Deleting or recreating a view under a reused NodeId leaves no stale commands.
+        screen.apply(&batch(vec![native(2, "pulse", nsh_core::JsonValue::Null)]));
+        screen.apply(&batch(vec![MountItem::Delete { id: 2 }]));
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Native),
+            frame(2, 0.0, 0.0, 10.0, 10.0),
+            insert(1, 2),
+            component(2, "acme.toggle"),
+        ]));
+        assert!(
+            screen
+                .native_commands("view:2")
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -5562,6 +6070,99 @@ mod tests {
         );
         screen.apply(&batch(vec![MountItem::Remove { id: 8 }]));
         assert_eq!(screen.texts(), ["Home", "Close"]);
+    }
+
+    /// Two dialogs over the same place, 2 before 4 in the tree, whichever is
+    /// presented first.
+    fn two_dialogs(first: MountItem, second: MountItem) -> Screen {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Modal),
+            create(4, ViewKind::Modal),
+            create(6, ViewKind::Text),
+            create(8, ViewKind::Text),
+            text(6, "Close"),
+            text(8, "Close"),
+            frame(2, 0.0, 0.0, 100.0, 100.0),
+            frame(4, 0.0, 0.0, 100.0, 100.0),
+            frame(6, 0.0, 0.0, 100.0, 20.0),
+            frame(8, 0.0, 0.0, 100.0, 20.0),
+            insert(2, 6),
+            insert(4, 8),
+        ]));
+        screen.apply(&batch(vec![first]));
+        screen.apply(&batch(vec![second]));
+        screen
+    }
+
+    fn insert_before(parent: NodeId, child: NodeId, before: NodeId) -> MountItem {
+        MountItem::Insert {
+            parent,
+            child,
+            before: Some(before),
+        }
+    }
+
+    /// What presses, selectors, Tab and a back each take for the top dialog.
+    fn assert_top_dialog(screen: &Screen, modal: NodeId, close: NodeId) {
+        let at = Point::new(Points(10.0), Points(10.0));
+        assert_eq!(screen.hit_pointer_in(at, ROOT, None), close);
+        let found = screen.resolve(&Selector::parse("text:Close").unwrap());
+        assert_eq!(found.first(), Some(&close));
+        assert_eq!(screen.focus_scope(ROOT), Some(modal));
+        assert_eq!(screen.newest_modal(), Some(modal));
+        assert!(matches!(screen.back_target(), Back::Close { modal: m, .. } if m == modal));
+    }
+
+    #[test]
+    fn the_last_dialog_presented_is_on_top_wherever_it_is_in_the_tree() {
+        let screen = two_dialogs(insert(1, 2), insert(1, 4));
+        assert_top_dialog(&screen, 4, 8);
+        // Presented last, though it is written before the other one.
+        let mut screen = two_dialogs(insert(1, 4), insert_before(1, 2, 4));
+        assert_top_dialog(&screen, 2, 6);
+        // It closes: the other one is on top.
+        screen.apply(&batch(vec![MountItem::Remove { id: 2 }]));
+        assert_top_dialog(&screen, 4, 8);
+        // And opens again.
+        screen.apply(&batch(vec![insert_before(1, 2, 4)]));
+        assert_top_dialog(&screen, 2, 6);
+    }
+
+    #[test]
+    fn a_dialog_moved_in_the_tree_keeps_its_place_over_the_others() {
+        let mut screen = two_dialogs(insert(1, 2), insert(1, 4));
+        screen.apply(&batch(vec![insert(1, 2)]));
+        assert_top_dialog(&screen, 4, 8);
+    }
+
+    #[test]
+    fn dialogs_leave_and_come_back_with_the_view_that_holds_them() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(10, ViewKind::View),
+            frame(10, 0.0, 0.0, 100.0, 100.0),
+            create(2, ViewKind::Modal),
+            create(4, ViewKind::Modal),
+            create(6, ViewKind::Text),
+            create(8, ViewKind::Text),
+            text(6, "Close"),
+            text(8, "Close"),
+            frame(2, 0.0, 0.0, 100.0, 100.0),
+            frame(4, 0.0, 0.0, 100.0, 100.0),
+            frame(6, 0.0, 0.0, 100.0, 20.0),
+            frame(8, 0.0, 0.0, 100.0, 20.0),
+            insert(2, 6),
+            insert(4, 8),
+            insert(1, 10),
+            insert(10, 2),
+            insert(1, 4),
+        ]));
+        assert_top_dialog(&screen, 4, 8);
+        screen.apply(&batch(vec![MountItem::Remove { id: 10 }]));
+        assert_top_dialog(&screen, 4, 8);
+        screen.apply(&batch(vec![insert_before(1, 10, 4)]));
+        assert_top_dialog(&screen, 2, 6);
     }
 
     #[test]

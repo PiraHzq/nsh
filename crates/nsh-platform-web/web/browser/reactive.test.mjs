@@ -75,6 +75,26 @@ test("a spread of a function sets what it gives on each run and unsets what it n
   ]);
 });
 
+test("a spread never reads `children`, which the element's own render", () => {
+  const values = new Values();
+  const calls = [];
+  const runs = [];
+  const reactive = { getOwner: () => null, renderEffect: fn => { runs.push(fn); fn(); } };
+  const dom = createDom((op, args) => calls.push([op, args]), values, reactive, () => true, () => {});
+  let built = 0;
+  dom.rt.spread(values.makeNode(2), {
+    class: "p-2",
+    get children() { built++; return "content"; },
+    cursor: "pointer",
+  });
+  runs[0]();
+  assert.equal(built, 0);
+  assert.deepEqual(calls.filter(([op]) => op === 303).map(([, [, name]]) => name), [
+    "class", "cursor",
+    "class", "cursor",
+  ]);
+});
+
 test("platform backdrops set, update and clear with the matching decoder key", () => {
   const mac = { blending: "behindWindow" };
   const macUpdated = { material: "sidebar" };
@@ -163,10 +183,10 @@ async function fixture() {
     const wasm = values.bind(raw);
     wasm.nsh_browser_initialize();
     let live = true;
-    const invoke = (op, args) => values.boundary(() => values.with([args], ([id]) => values.result(wasm.nsh_browser_call(op, id))), () => raw.nsh_browser_trace());
+    const invoke = (op, args) => values.boundary(() => values.with(args, ids => values.result(wasm.nsh_browser_call(op, ...ids))), () => raw.nsh_browser_trace());
     const api = createReactive(invoke, () => live, values);
     const dom = createDom(invoke, values, api, () => live, () => {});
-    const components = createComponents(invoke, values, api, dom);
+    const components = createComponents(invoke, values, api, dom, () => {});
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
     return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
@@ -602,7 +622,7 @@ test("a canvas redrawn for long reuses its value slots once their generations ar
   // A slot rests at most once between two accountings, so the generations
   // each moved, modulo 4,096, count the slot's uses.
   let used = 0, t = 0;
-  for (let round = 0; round < 50; round++) {
+  for (let round = 0; round < 90; round++) {
     const before = generations();
     for (let frame = 0; frame < 60; frame++) tick.set(++t);
     used += generations().reduce((sum,generation,i)=>sum+((generation-(before[i]??0))&4095),0);
@@ -657,7 +677,7 @@ test("an OffscreenCanvas cleared whole starts its recording anew", { skip: !path
 });
 
 test("navigation keeps duplicate route entries and keymaps validate atomically", { skip: !path }, async () => {
-  const f=await fixture();const env=createEnvironment(f.api,f.invoke,f.dom);
+  const f=await fixture();const env=createEnvironment(f.api,f.invoke,f.dom,()=>{});
   const {createNavStack}=createNavigation(f.api,f.dom,env);
   let dispose,nav;
   f.api.root(stop=>{dispose=stop;nav=createNavStack(["a","a","b"]);});
@@ -680,7 +700,7 @@ test("a pop reads the outgoing page's animation before the route disappears", { 
     if (op === 303 && args[1] === "animation") changes.push([args[0], args[2]]);
     return f.invoke(op, args);
   }, f.values, f.api, f.live, () => {});
-  const env = createEnvironment(f.api, f.invoke, dom);
+  const env = createEnvironment(f.api, f.invoke, dom, () => {});
   const { createNavStack, NavStack, NavPage } = createNavigation(f.api, dom, env);
   for (const method of ["pop", "popToRoot"]) {
     const pages = [];
@@ -727,7 +747,7 @@ test("a route's page made by nested hot components is the stack's own screen", {
     return result;
   };
   const dom = createDom(invoke, f.values, f.api, f.live, () => {});
-  const env = createEnvironment(f.api, f.invoke, dom);
+  const env = createEnvironment(f.api, f.invoke, dom, () => {});
   const { createNavStack, NavStack, NavPage } = createNavigation(f.api, dom, env);
   // A development bundle's components: each a proxy returning an accessor, here one around the next.
   const { hot } = createHot(f.api, error => { throw error; });
@@ -1556,6 +1576,30 @@ test("a listener whose owner went runs unowned, as QuickJS runs it", { skip: !pa
   close();
 });
 
+test("a listener runs unowned while its view's owner lives, as QuickJS runs it", { skip: !path }, async () => {
+  const { api, values, dom, close } = await fixture();
+  const count = api.signal(1);
+  let node, dispose, doubled, owner = "not called";
+  api.root(stop => {
+    dispose = stop;
+    node = dom.rt.element("view");
+    // A press that closes the view it belongs to (a page switch), then
+    // makes state that outlives it.
+    dom.rt.prop(node, "onPress", () => {
+      owner = api.getOwner();
+      dispose();
+      doubled = api.computed(() => count() * 2);
+      api.cleanup(() => assert.fail("a listener's cleanup has no owner to run with"));
+    });
+  });
+  dom.event(values.nodeIds.get(node), "onPress", 1);
+  assert.equal(owner, null);
+  assert.equal(doubled(), 2);
+  count.set(5);
+  assert.equal(doubled(), 10);
+  close();
+});
+
 test("an on* prop NSH does not know is skipped, as QuickJS skips it", { skip: !path }, async () => {
   const { api, dom, close } = await fixture();
   api.root(() => {
@@ -1611,6 +1655,40 @@ test("Rust component event callbacks retain their error boundary owner", { skip:
   const read = value => typeof value === "function" ? read(value()) : value;
   assert.equal(read(output), "component event");
   dispose(); close();
+});
+
+// A lone child's getter holds the app's expression as written
+// (`{items().map(..)}`), with no effect of its own: the children are read
+// again when what it reads changes, while the component shows them.
+test("a lazy component's children follow what their expression reads while shown", { skip: !path }, async () => {
+  const { api, values, components, close } = await fixture();
+  const Component = components.make({ name: "Fixture", id: 0, props: [{ name: "children", kind: "children" }], events: [], methods: [], hostProps: [], lazy: true }, () => {});
+  const seen = [];
+  const cleaned = [];
+  let dispose, node, count;
+  api.root(stop => {
+    dispose = stop;
+    count = api.signal(1);
+    node = Component({ get children() {
+      const value = count();
+      seen.push(value);
+      api.cleanup(() => cleaned.push(value));
+      return `Item ${value}`;
+    } });
+  });
+  const id = values.nodeIds.get(node);
+  assert.deepEqual(seen, []);
+  components.children(id, true);
+  assert.deepEqual(seen, [1]);
+  count.set(2);
+  assert.deepEqual([seen, cleaned], [[1, 2], [1]]);
+  components.children(id, false);
+  count.set(3);
+  assert.deepEqual([seen, cleaned], [[1, 2], [1, 2]]);
+  components.children(id, true);
+  assert.deepEqual(seen, [1, 2, 3]);
+  dispose();
+  close();
 });
 
 test("Rust renderer getters retain their error boundary owner", { skip: !path }, async () => {
@@ -2242,6 +2320,50 @@ test("direct signal reads and writes avoid per-field handle unpacking across the
   } finally { f.close(); }
 });
 
+// #7423: every argument crossed as an item of an array, to be read, retained
+// and released on its own, so a static view took some 200 calls.
+test("making an element takes a few value bridge calls per prop", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    let node;
+    const count = body => { f.resetValueCalls(); body(); return f.valueCalls; };
+    f.api.root(() => {
+      const created = count(() => { node = f.dom.rt.element("view"); });
+      assert.ok(created <= 6, `element: ${created}`);
+      const prop = count(() => f.dom.rt.prop(node, "testID", "a"));
+      assert.ok(prop <= 6, `string prop: ${prop}`);
+      const style = count(() => f.dom.rt.prop(node, "style", { width: 20 }));
+      assert.ok(style <= 15, `style of one property: ${style}`);
+      const effect = count(() => f.api.renderEffect(() => {}));
+      assert.ok(effect <= 5, `effect: ${effect}`);
+      const untracked = count(() => f.api.untracked(() => {}));
+      assert.ok(untracked <= 1, `untracked: ${untracked}`);
+      const computed = count(() => f.api.computed(() => 1));
+      assert.ok(computed <= 5, `computed: ${computed}`);
+    });
+  } finally { f.close(); }
+});
+
+test("call arguments keep their values, missing ones are undefined and text of any length crosses whole", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    // A context's fallback comes back as it was given.
+    const symbol = Symbol("s"), object = {}, fn = () => {};
+    for (const value of [undefined, null, false, true, 0, NaN, 4294967295, -1, "", "é", "😀".repeat(40), "a".repeat(64), "a".repeat(65), symbol, object, fn, 5n]) {
+      assert.ok(Object.is(f.invoke(112, [{}, value]), value), String(value));
+    }
+    assert.equal(f.invoke(112, [{}]), undefined);
+    // Text around the sizes of the buffers it is read into.
+    const { echo } = f.modules().exports.get("test/browser").CallbackBox;
+    for (const text of ["", "a", "é", "a".repeat(32), "a".repeat(33), "a".repeat(31) + "é", "é".repeat(32), "é".repeat(33), "a".repeat(63) + "é", "a".repeat(64), "a".repeat(65), "中".repeat(200), "😀".repeat(200)]) {
+      assert.equal(echo(text), text);
+    }
+    assert.equal(echo("\ud800"), "\ufffd");
+    assert.throws(() => f.invoke(301, [1]), /expected text/);
+    assert.throws(() => f.invoke(301, []), /expected text/);
+  } finally { f.close(); }
+});
+
 test("linked signals follow their source until set, as in nsh-js", { skip: !path }, async () => {
   const { api, close } = await fixture();
   const seen = [];
@@ -2300,6 +2422,146 @@ test("loading boundaries show their fallback until first loads end and async com
   user.refetch();
   assert.equal(read(output), "refreshing two");
   dispose(); close();
+});
+
+// A lone child's getter holds the app's expression as written
+// (`{items().map(..)}`), with no effect of its own: the boundary and the
+// provider read it again when what it reads changes.
+test("a lone child of ErrorBoundary, Loading and a provider follows what its expression reads", { skip: !path }, async () => {
+  const { api, close } = await fixture();
+  const Name = api.context("none");
+  const read = value => typeof value === "function" ? read(value()) : Array.isArray(value) ? value.flatMap(read) : [value];
+  const cleaned = [];
+  let dispose, count, outputs;
+  api.root(stop => {
+    dispose = stop;
+    count = api.signal(1);
+    const props = () => ({ value: "x", get children() {
+      const value = count();
+      api.cleanup(() => cleaned.push(value));
+      // The function runs later: it still finds the provider.
+      return [value].map(n => () => `${n} ${Name()}`);
+    } });
+    outputs = [api.ErrorBoundary(props()), api.Loading(props()), Name.Provider(props())];
+  });
+  assert.deepEqual(outputs.flatMap(read), ["1 none", "1 none", "1 x"]);
+  count.set(2);
+  assert.deepEqual(outputs.flatMap(read), ["2 none", "2 none", "2 x"]);
+  assert.deepEqual(cleaned, [1, 1, 1]);
+  dispose();
+  assert.deepEqual(cleaned, [1, 1, 1, 2, 2, 2]);
+  close();
+});
+
+test("a lone child that throws when read again reaches its own boundary, and reset reads it again", { skip: !path }, async () => {
+  const { api, close } = await fixture();
+  const read = value => typeof value === "function" ? read(value()) : value;
+  let dispose, count, output, reset, runs = 0;
+  api.root(stop => {
+    dispose = stop;
+    count = api.signal(1);
+    output = api.ErrorBoundary({
+      fallback: () => "outer",
+      get children() {
+        return api.ErrorBoundary({
+          fallback: (error, again) => { reset = again; return `caught ${error.message}`; },
+          get children() { runs++; if (count() === 2) throw new Error("two"); return `Item ${count()}`; },
+        });
+      },
+    });
+  });
+  assert.equal(read(output), "Item 1");
+  count.set(2);
+  assert.equal(read(output), "caught two");
+  assert.equal(runs, 2);
+  // The children are gone: only the reset reads them again.
+  count.set(3);
+  assert.equal(read(output), "caught two");
+  reset();
+  assert.equal(read(output), "Item 3");
+  count.set(4);
+  assert.deepEqual([read(output), runs], ["Item 4", 4]);
+  dispose();
+  close();
+});
+
+test("a provider's lone child that throws is rendered once, whatever is around it", { skip: !path }, async () => {
+  for (const boundary of [true, false]) {
+    const { api, close } = await fixture();
+    const Name = api.context("none");
+    const read = value => typeof value === "function" ? read(value()) : value;
+    let runs = 0;
+    const provide = depth => (depth % 2 ? Name.Provider : api.Loading)({ value: "x", get children() {
+      if (depth) return provide(depth - 1);
+      runs++;
+      throw new Error("child");
+    } });
+    // Read after the root is made: a boundary gets the error as that ends.
+    const render = () => read(api.root(() => boundary
+      ? api.ErrorBoundary({ fallback: error => `caught ${error.message}`, get children() { return provide(5); } })
+      : provide(5)));
+    if (boundary) assert.equal(render(), "caught child");
+    else assert.throws(render, /child/);
+    assert.equal(runs, 1, `boundary: ${boundary}`);
+    close();
+  }
+});
+
+// Setting the context again on each run would stack a frame per run, which
+// every lookup walks and whose drop recurses.
+test("a lone child read many times keeps the one context set for it", { skip: !path }, async () => {
+  const { api, close } = await fixture();
+  const Name = api.context("none");
+  const seen = [];
+  let dispose, count;
+  api.root(stop => {
+    dispose = stop;
+    count = api.signal(0);
+    const props = () => ({ value: "x", get children() {
+      const value = count();
+      return () => { if (value % 20000 === 0) seen.push(`${value} ${Name()}`); };
+    } });
+    const outputs = [api.ErrorBoundary(props()), api.Loading(props()), Name.Provider(props())];
+    api.renderEffect(() => outputs.forEach(read => read()));
+  });
+  for (let i = 1; i <= 20000; i++) count.set(i);
+  assert.deepEqual(seen, ["0 none", "0 none", "0 x", "20000 none", "20000 none", "20000 x"]);
+  assert.doesNotThrow(dispose);
+  close();
+});
+
+test("Loading waits for a lone child read again, and keeps showing its children once it has", { skip: !path }, async () => {
+  const { api, invoke, close, live } = await fixture();
+  const { createResource } = await import("./resource.js");
+  const resource = createResource(invoke, api, live, () => {});
+  const read = value => typeof value === "function" ? read(value()) : value;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const loads = [];
+  let dispose, id, output, fallbacks = 0;
+  api.root(stop => {
+    dispose = stop;
+    id = api.signal(1);
+    output = api.Loading({
+      fallback: () => { fallbacks++; return "loading"; },
+      get children() {
+        const n = id();
+        const data = resource(() => new Promise(resolve => loads.push(resolve)));
+        return () => `${n} ${data() ?? "pending"}`;
+      },
+    });
+  });
+  assert.equal(read(output), "loading");
+  id.set(2);
+  assert.equal(read(output), "loading");
+  loads[0]("old"); await settle();
+  assert.equal(read(output), "loading");
+  loads[1]("new"); await settle();
+  assert.equal(read(output), "2 new");
+  id.set(3);
+  assert.equal(read(output), "3 pending");
+  assert.equal(fallbacks, 1);
+  dispose();
+  close();
 });
 
 test("unmounted If, Each, scroll content, component renders, and root mounts emit Op::Release synchronously", { skip: !path }, async () => {

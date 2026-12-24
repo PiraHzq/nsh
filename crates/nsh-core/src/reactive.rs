@@ -166,6 +166,11 @@ pub unsafe trait Host: Copy + 'static {
     /// A flush ran away (an effect keeps changing what it reads): keep the
     /// error to report.
     fn runaway(self);
+    /// Debug builds: where the running code wrote a signal (a JS stack
+    /// frame), for [`warn_write`] when the writer gave none.
+    fn write_site(self) -> Option<String> {
+        None
+    }
 }
 
 /// A context frame set by a provider, and the frame it shadows.
@@ -341,6 +346,9 @@ pub struct Graph<H: Host> {
     /// Emptied `updates`/`effects` queues kept for the next round, so a
     /// round allocates no queue of its own ([`Graph::queue`]).
     spare: Vec<Vec<u32>>,
+    /// The values kept for the cleanups running now, the innermost owner's
+    /// last ([`clean_node`]): one stack, so an owner allocates no list.
+    kept: Vec<SlotRef>,
     exec: u64,
     runs: u64,
     /// Monotonic per-run counter used to ignore superseded failure rollbacks.
@@ -359,6 +367,13 @@ pub struct Graph<H: Host> {
     /// Debug builds: signals already warned about ([`warn_write`]).
     #[cfg(debug_assertions)]
     warned: rustc_hash::FxHashSet<(u32, u32)>,
+    /// Debug builds: write sites already warned about ([`warn_write`]).
+    #[cfg(debug_assertions)]
+    warned_sites: rustc_hash::FxHashSet<(bool, String)>,
+    /// Debug builds: where effects were made, with their generation
+    /// ([`effect_at`]).
+    #[cfg(debug_assertions)]
+    effect_sites: rustc_hash::FxHashMap<u32, (u32, &'static std::panic::Location<'static>)>,
     /// Whether an event handler's batch ([`handler_batch`]) runs its body
     /// as the outermost round: [`flush`] may run what it queued so far.
     flushable: bool,
@@ -381,8 +396,13 @@ impl<H: Host> Graph<H> {
             bodies: Vec::new(),
             #[cfg(debug_assertions)]
             warned: Default::default(),
+            #[cfg(debug_assertions)]
+            warned_sites: Default::default(),
+            #[cfg(debug_assertions)]
+            effect_sites: Default::default(),
             flushable: false,
             spare: Vec::new(),
+            kept: Vec::new(),
             exec: 0,
             runs: 0,
             run_seq: 0,
@@ -993,6 +1013,7 @@ impl<H: Host> Graph<H> {
         }
     }
 
+    #[inline]
     fn unlink_observers(&mut self, id: u32) {
         while let Some((o, slot)) = self.nodes[id as usize].observers.pop() {
             let srcs = &mut self.nodes[o as usize].sources;
@@ -1023,6 +1044,14 @@ impl<H: Host> Graph<H> {
             cleanups,
             context: n.context.take(),
         };
+        self.free_slot(id);
+        held
+    }
+
+    /// Gives slot `id`, which holds nothing any more, back to the arena.
+    #[inline]
+    fn free_slot(&mut self, id: u32) {
+        let n = &mut self.nodes[id as usize];
         n.kind = Kind::Free;
         n.handle = false;
         n.lifecycle = Lifecycle::Free;
@@ -1032,7 +1061,6 @@ impl<H: Host> Graph<H> {
             self.companions.remove(&id);
         }
         self.free.push(id);
-        held
     }
 
     /// Solid's `markDownstream`.
@@ -1489,7 +1517,7 @@ fn changed<H: Host>(h: H, id: u32, next: &H::Value) -> bool {
 /// Solid's `writeSignal`: takes `next` (owned).
 pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
     #[cfg(debug_assertions)]
-    warn_write(h, id);
+    warn_write(h, id, None);
     if !changed(h, id, &next) {
         h.free(next);
         return;
@@ -1599,53 +1627,76 @@ pub fn read<H: Host>(h: H, id: u32) -> H::Value {
 }
 
 /// Solid's `cleanNode`: unlinks the node's sources, disposes what it owns
-/// and runs its cleanups.
+/// and runs its cleanups. Those still read the values it owns: signals (a
+/// host's that are owned, [`Graph::owned_signal`]) go after them, and a
+/// memo, disposed before them, keeps its last value until then, as one a
+/// handle names does.
+#[inline]
 fn clean_node<H: Host>(h: H, id: u32) {
-    let (slot, companions) = {
-        let graph = g(h);
-        let Some(n) = graph.slot(id).filter(|n| !n.is_free()) else {
-            return;
-        };
-        let slot = SlotRef::new(id, n.generation);
-        graph.unlink_sources(id);
-        let companions = (!graph.companions.is_empty())
-            .then(|| graph.companions.remove(&id))
-            .flatten();
-        let n = &mut graph.nodes[id as usize];
-        if companions.is_none() && n.owned.is_empty() && n.cleanups.is_empty() {
-            n.state = DirtyState::Clean;
-            return;
-        }
-        (slot, companions)
-    };
-    // The roots that go with it first, the last added first: what they
-    // run as they go (their cleanups) still finds what this one made.
-    if let Some(companions) = companions {
-        for companion in companions.into_iter().rev() {
-            if g(h).is_live_slot(companion) {
-                dispose(h, companion.id);
-            }
-        }
+    let graph = g(h);
+    if graph.slot(id).is_none_or(Node::is_free) {
+        return;
+    }
+    graph.unlink_sources(id);
+    let n = &mut graph.nodes[id as usize];
+    if n.owned.is_empty() && n.cleanups.is_empty() && graph.companions.is_empty() {
+        n.state = DirtyState::Clean;
+        return;
+    }
+    clean_owner(h, id);
+}
+
+/// The rest of [`clean_node`], for a node that may own something or have
+/// cleanups. Apart, so the many that do not pay nothing for it.
+#[inline(never)]
+fn clean_owner<H: Host>(h: H, id: u32) {
+    let graph = g(h);
+    let n = &graph.nodes[id as usize];
+    let slot = SlotRef::new(id, n.generation);
+    let cleans = !n.cleanups.is_empty();
+    let kept = graph.kept.len();
+    if !graph.companions.is_empty() {
+        dispose_companions(h, id);
     }
     // What runs here may let the node go (a cleanup disposing its owner),
     // and its slot may hold another node by the next step: that node's
     // children and cleanups are not this one's.
-    while let Some(c) = {
+    while let Some(child) = {
         let graph = g(h);
-        if !graph.has_slot(slot) {
-            None
-        } else {
-            let mut next = None;
-            while let Some(child) = graph.nodes[id as usize].owned.pop() {
-                if graph.is_live_slot(child) {
-                    next = Some(child.id);
-                    break;
-                }
-            }
-            next
-        }
+        graph
+            .has_slot(slot)
+            .then(|| graph.nodes[id as usize].owned.pop())
+            .flatten()
     } {
-        dispose(h, c);
+        let graph = g(h);
+        let Some(n) = graph.slot_mut(child.id) else {
+            continue;
+        };
+        if !n.is_live() || n.generation != child.generation {
+            continue;
+        }
+        match n.kind {
+            // Nothing to clean: a signal has no sources, children or
+            // cleanups.
+            Kind::Signal if !n.handle => {
+                if cleans {
+                    // Unlinked now, as a disposed memo is: what reads it
+                    // outside would run after the round, when it is gone.
+                    graph.unlink_observers(child.id);
+                    graph.kept.push(child);
+                } else {
+                    free_value(h, child.id);
+                }
+                continue;
+            }
+            // One whose last run failed may hold no value to keep.
+            Kind::Memo if cleans && !n.handle && !n.failed => {
+                n.handle = true;
+                graph.kept.push(child);
+            }
+            _ => {}
+        }
+        dispose(h, child.id);
     }
     while let Some(f) = {
         let graph = g(h);
@@ -1656,9 +1707,48 @@ fn clean_node<H: Host>(h: H, id: u32) {
     } {
         h.run_cleanup(f);
     }
-    let graph = g(h);
+    let mut graph = g(h);
+    if graph.kept.len() > kept {
+        for at in kept..graph.kept.len() {
+            let graph = g(h);
+            let value = graph.kept[at];
+            if graph.has_slot(value) {
+                free_value(h, value.id);
+            }
+        }
+        graph = g(h);
+        graph.kept.truncate(kept);
+    }
     if graph.has_slot(slot) {
         graph.nodes[id as usize].state = DirtyState::Clean;
+    }
+}
+
+/// Disposes the roots that go with owner `id`, the last added first. They go
+/// before what it made, which their cleanups still find.
+#[cold]
+fn dispose_companions<H: Host>(h: H, id: u32) {
+    let companions = g(h).companions.remove(&id).unwrap_or_default();
+    for companion in companions.into_iter().rev() {
+        if g(h).is_live_slot(companion) {
+            dispose(h, companion.id);
+        }
+    }
+}
+
+/// Frees node `id`, which holds only its value: a signal, or a memo that is
+/// disposed already. [`dispose`] without what neither needs.
+fn free_value<H: Host>(h: H, id: u32) {
+    let graph = g(h);
+    graph.unlink_observers(id);
+    let n = &mut graph.nodes[id as usize];
+    debug_assert!(n.func.is_none() && n.context.is_none() && n.cleanups.is_empty());
+    let value = std::mem::replace(&mut n.value, H::empty());
+    let equals = std::mem::replace(&mut n.equals, Equals::Default);
+    graph.free_slot(id);
+    h.free(value);
+    if let Equals::Custom(equals) = equals {
+        h.free_equals(equals);
     }
 }
 
@@ -1745,10 +1835,28 @@ pub fn memo<H: Host>(
 /// at once (inside a round too); a user effect after the render effects of
 /// the round, or now outside one.
 pub fn effect<H: Host>(h: H, kind: Kind, func: H::Func, value: H::Value) -> u32 {
+    effect_at(h, kind, func, value, None)
+}
+
+/// [`effect`], recording in debug builds where it was made (`at`) before
+/// it first runs, for [`warn_write`].
+pub(crate) fn effect_at<H: Host>(
+    h: H,
+    kind: Kind,
+    func: H::Func,
+    value: H::Value,
+    _at: Option<&'static std::panic::Location<'static>>,
+) -> u32 {
     debug_assert!(matches!(kind, Kind::Effect | Kind::UserEffect));
     let graph = g(h);
     let gone = graph.owner == DISPOSED;
     let id = graph.computation(kind, func, value);
+    #[cfg(debug_assertions)]
+    if let Some(at) = _at
+        && let Some(generation) = graph.slot(id).map(|n| n.generation)
+    {
+        graph.effect_sites.insert(id, (generation, at));
+    }
     if gone {
         dispose(h, id);
     } else if kind == Kind::UserEffect && graph.effects.is_some() && graph.runs <= MAX_RUNS {
@@ -1812,7 +1920,11 @@ pub fn component_body<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
 /// date, and only the signal written first is the app's.
 #[cfg(debug_assertions)]
 #[inline(never)]
-pub(crate) fn warn_write<H: Host>(h: H, id: u32) {
+pub(crate) fn warn_write<H: Host>(
+    h: H,
+    id: u32,
+    at: Option<&'static std::panic::Location<'static>>,
+) {
     let graph = g(h);
     let Some(node) = graph.slot(id) else {
         return;
@@ -1832,7 +1944,31 @@ pub(crate) fn warn_write<H: Host>(h: H, id: u32) {
         return;
     }
     let generation = node.generation;
-    if !graph.warned.insert((id, generation)) {
+    if graph.warned.contains(&(id, generation)) {
+        return;
+    }
+    let effect = in_effect
+        .then(|| {
+            let listener = graph.listener;
+            let live = graph.slot(listener).map(|n| n.generation);
+            graph
+                .effect_sites
+                .get(&listener)
+                .filter(|(g, _)| Some(*g) == live)
+                .map(|(_, at)| *at)
+        })
+        .flatten();
+    // The JS stack is read only once a warning is due.
+    let site = match at {
+        Some(at) => Some(at.to_string()),
+        None => h.write_site(),
+    };
+    let graph = g(h);
+    graph.warned.insert((id, generation));
+    // One warning per place: a write in a list's rows reports once.
+    if let Some(site) = &site
+        && !graph.warned_sites.insert((in_effect, site.clone()))
+    {
         return;
     }
     let place = if in_effect {
@@ -1840,9 +1976,11 @@ pub(crate) fn warn_write<H: Host>(h: H, id: u32) {
     } else {
         "a component body"
     };
+    let site = site.map_or(String::new(), |s| format!(" at {s}"));
+    let made = effect.map_or(String::new(), |e| format!(" (effect made at {e})"));
     log::warn!(
-        "a signal was written in {place}: it makes the graph run again from inside a run. \
-         For a value that follows another use `computed` or `linked_signal` (TS: \
+        "a signal was written in {place}{site}{made}: it makes the graph run again from inside a \
+         run. For a value that follows another use `computed` or `linked_signal` (TS: \
          `linkedSignal`); for a reaction to an event write it in the listener \
          (reported in debug builds only)"
     );

@@ -26,6 +26,25 @@ what is ported. A module ported from one names its source in its module doc; kee
 | `details` | a foldable block (`details`): Tiptap's `details` / `detailsSummary` / `detailsContent`, the summary a block edited in place, the fold kept by the view (`extensions::kit::details_kit`, not in the starter) |
 | `formats/` | `DocFormat`: `JsonFormat`, `PlainTextFormat`, `MarkdownFormat` (names mapped by `MarkdownNames`; GFM task items read as `taskList` / `taskItem`, a run of them splitting a bullet list, and write as `- [x]` / `- [ ]`; Markdown read to 64 levels of blocks and inline content, deeper content as its text, so a paste of thousands of nested quotes cannot run the stack out), the clipboard's `slice_to_text` / `slice_from_text` |
 
+The starter schema requires a paragraph at the start of each list item. When the reader fills in an empty
+paragraph before another block, the writer puts that block on the indented line immediately below the marker.
+A blank line there would end the item.
+
+Blank lines can separate items in one Markdown list. The writer alternates `.` and `)` between adjacent ordered lists
+and `-` and `+` between adjacent bullet or task lists of the same type. Each container starts its own sequence.
+
+The Markdown writer uses backtick fences for code blocks. It writes backticks and ASCII whitespace in a
+language as character references. This keeps the language in one token and line endings out of the code.
+
+At the start of a paragraph line, the writer encodes the first space or tab as `&#32;` or `&#9;`.
+The reference prevents Markdown from consuming the indentation or starting a new block. At the end of a
+paragraph or before a soft break, it encodes the last space or tab so Markdown keeps the whitespace and
+does not turn the soft break into a hard break. These rules also apply to copied inline content.
+Explicit hard breaks and code keep their usual Markdown forms.
+
+Markdown trims both ends of a heading. After closing the inline marks, the writer encodes the outermost
+space or tab at each end as `&#32;` or `&#9;`. This keeps the whitespace in both ATX and setext headings.
+
 ## Documents defined by the schema
 
 The kernel knows no node or mark by name. A document's types, their content (`"paragraph+"`, `"inline*"`,
@@ -33,6 +52,11 @@ The kernel knows no node or mark by name. A document's types, their content (`"p
 are the schema's, written in Rust (`SchemaSpec`) or JSON (`SchemaSpec::from_json`). The first block type is the
 default one (what `Enter` creates, what fills required content). `starter` is a schema like any app's, not a part of
 the kernel; formats and commands take type names or types as parameters.
+
+When bold and italic start together, the Markdown writer opens the longer run first within the enclosing
+marks and keeps schema order for ties. Closing both and reopening bold would write `*****`, which can leave
+literal asterisks on import. If a link or strikethrough splits the run, a character reference keeps an
+internal space or tab inside the reopened emphasis.
 
 ## Steps and transactions
 
@@ -54,7 +78,17 @@ keystroke, a paste, a command, an IME commit. `EditorState::apply_transaction` a
 Positions are ProseMirror's linear positions: a text counts its length, a leaf node one, a node with content its two
 boundaries. Text lengths are UTF-16 code units, as the platforms' text systems and JS count them (texts are stored as
 UTF-8; `model::utf16_to_byte` converts). Commands and the view move by grapheme clusters, never inside one, and never
-split a surrogate pair. A text selection's head has an `Affinity` (upstream, downstream) that says on which side of a
+split a surrogate pair. An exception is a Backspace key in a script typed a code point per key (Hebrew,
+Arabic and the scripts beside them up to U+08FF, the Indic scripts from Devanagari to Sinhala, Thai, Lao,
+Tibetan, Myanmar, Khmer): it takes the code point before the caret alone (a vowel sign, a virama, the last
+letter of a conjunct) and leaves the rest of the cluster (`backspace_len`, which judges a cluster by its
+first code point). What it leaves of a conjunct can join the consonant after the caret, and the caret is
+then inside that cluster. A deletion the platform makes in the sink is replayed as the Backspaces that
+take as much (`replayed_backspaces`, `exact_deletion`), so an on-screen keyboard that takes a vowel sign
+leaves its letter too. They are counted in the textblock's text before the caret when that ends with the
+text deleted, since the sink can start inside a cluster of it, and in the sink's text otherwise, as for
+a range iOS announces away from the caret; the last of them takes the rest of a cluster that goes whole.
+A text selection's head has an `Affinity` (upstream, downstream) that says on which side of a
 line wrap or a bidi boundary the caret shows. Positions shift with every change: anything that must outlive edits
 (comments, anchors, collaboration) keeps an id in a node's attributes or a mark, never a position, or maps its
 positions through each transaction's `mapping`.
@@ -86,7 +120,7 @@ created. Its hooks:
 - Events: `handle_key_down`, `handle_text_input`, `handle_paste` are asked in plugin order and the first that returns
   `true` consumes the event; the view's default handling runs only when none does. Keymaps and input rules are plugins
   of this kind, so their order in the plugin list is their priority.
-- `decorations`: inline, widget and node decorations the view draws without changing the document.
+- `decorations`: inline, view and node decorations the view draws without changing the document.
 - `view_created` / `view_updated` / `view_destroyed`: the plugin's part of a view's life.
 
 Asynchronous work (a link preview, a spell check, a server's answer) never edits a stored state: when the result comes
@@ -121,6 +155,14 @@ its value stays equal and no JS runs. `getPos` reads a position a Rust effect ke
 `updateAttributes` and `deleteNode` dispatch transactions. Inline views report their widths for the geometry; an
 edit before them moves them all, and `layout_rev` goes up once for all of them, in a task.
 
+A view decoration (`Decoration::view(pos, side, render)`, ProseMirror's `Decoration.widget`) draws the app's view in a
+line without a node: one unit of the drawn text, none of the document. `spec.key` is its identity, as in ProseMirror:
+decorations with the same key and side are equal and draw as one, so the row keeps its element whatever function comes with the
+next set, wherever in its block it is then (`SpanKeys::sync`); without a key the function itself (`Arc::ptr_eq`) and the `class` are compared, so a mapped or cloned set
+keeps it and one made anew does not. `DecorationViewCx::pos` reads the row's offset when asked. In JS the
+component goes through the same table and `Renderer` as a node view's function, with props that never change
+(`RichDecorationViewProps`).
+
 ## The native view (`rich_editor/view/`)
 
 `RichEditor` (`nsh/base`) is a Rust component over an `EditorSession` (`view/session.rs`): the one live editor the
@@ -151,8 +193,8 @@ box, whose indicator holds a `✓` in the `taskCheckmark` part while `checked` a
 style (without it nothing is drawn, as before the part existed), and its content; a textblock is one text whose spans are its texts with
 their marks' parts (`classes.marks`), split at inline decorations (their `class`); inline leaves are their one-unit
 `leafText` (a line break), attachments (their node view), their `renderText` as a span of their part (a mention's
-`@name`, still one position: a press inside it lands on its nearer side), else a box of their part; widget decorations are
-attachments with their spec's `class`. A node view (`node_view.rs`: `NodeView`, registered in `NodeViews` or a
+`@name`, still one position: a press inside it lands on its nearer side), else a box of their part; view decorations are
+attachments: a box with their spec's `class` around what their function renders. A node view (`node_view.rs`: `NodeView`, registered in `NodeViews` or a
 plugin's `node_views` as an `Arc<dyn NodeView>`) renders a node type's blocks: `create` makes the element, which
 follows `cx.node()` while `update` returns true; `editable_content_slot` puts the editor's rendering of the content
 (`cx.take_content()`) inside it, measured in the block's box (a block moved by an edit before it carries it along)
@@ -213,7 +255,9 @@ while the app asks for either, turns them off there, and the iOS input reloads a
 drawn: the iOS sink gives no rect for its text, which is not where the editor draws it; the keyboard's bar offers
 the correction. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
 that scrolls a field into view as it focuses it (a browser) finds it, and scrolling the selection into view
-(`scroll_into_view`) brings the node in whole, as ProseMirror scrolls a node selection's DOM node. The sink's changes are replayed at the caret as the code `Editor`'s are (`sink_text.rs`), and a caret the
+(`scroll_into_view`) brings the node in whole, as ProseMirror scrolls a node selection's DOM node. The sink's changes
+are replayed at the caret as the code `Editor`'s are (`sink_text.rs`), except that a deletion is replayed as the
+Backspaces that take the text deleted, not as one per grapheme, and a caret the
 platform moves in the sink without a key (an input method that puts its caret between the brackets it typed) moves
 the editor's by as much, within the textblock and over text the document shows the same way. The sink is emptied
 when the caret moves and once it holds 256 bytes; on iOS it is set to the text of the caret's textblock before it
@@ -255,7 +299,8 @@ next key or a caret the editor follows (`follow_sink_caret`), so an edit whose t
 move there from being followed.
 While an input method composes, its text shows in the line at the caret with the block's
 typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
-text, while the sink (where the candidates open) stays at its start. The commit is one transaction tagged with the composition's id (`composition`
+text (on its line, also where the text after it wraps to the next), while the sink (where the candidates open) stays
+at its start. The commit is one transaction tagged with the composition's id (`composition`
 meta, which the history groups). `RichEditorEvent::CompositionChange(bool)` (Rust
 `.on_composition_change`, JS `onCompositionChange({ composing })`) reports each view's start/end transitions,
 including cancellation, after its session flag, held input and composition signal are updated. Updates within an
@@ -342,7 +387,9 @@ The range a gesture made is the touch selection; while it is the selection and t
 (a 32-point wide hit area holding the `selectionHandle` knob, above the start's line and below the end's, and, but on
 Android, a 2-point stem of the knob's color along the line) stands at
 each end and moves that end as a finger drags it, scrolling the end into view. Anything else that changes the
-selection drops it (`Rv::touch_follow`, from `take_state`). The system's edit menu opens on the sink
+selection drops it (`Rv::touch_follow`, from `take_state`). On Android a tap also shows the insertion handle under the
+caret (`caret_handle`), whose hit area covers the caret's line: a double tap's taps that land on
+it are handed to the text (`Rv::end_caret_drag`) and select the word on that line. The system's edit menu opens on the sink
 (`ElementRef::open_edit_menu`, `Command::OpenEditMenu`: `UIEditMenuInteraction` on iOS, a floating `ActionMode`
 on Android) over the selection when the long press's finger lifts, after a sweep, a double tap, a handle let go and
 a tap on the selection, and at the caret after a long press on blank space or a tap on the caret. As gpui-kit's
@@ -411,6 +458,12 @@ document's tables in order, and `Tree::table_holders` those in each other box), 
 (a memo of its block) wakes only the two tables a change of it concerns. The drop line is a region of its own too
 (`drop_line`).
 
+The controls are in a layer of their own over the content box, out of the document's flow. In a scroll view that culls
+its content, an `each` makes its rows past the 32nd later, and the core sizes their placeholders as the views in the
+flow beside them: beside the document's wrapper, every table past the 32nd added the document's whole height to the
+scroll range. The layer also holds an empty view placed absolutely, so the core asks for those rows at once
+(`Core::size_placeholders`), also when no table has controls yet (no resize handles, or the caret elsewhere).
+
 Each drawn table is memoized once per table node change (`Rv::track_table` -> `TableMemo` / `TableData` in
 `view/table.rs`, unified under the table block id for both plain tables and `editable_content_slot` node views).
 `TableData` seeds its `Arc<TableMap>` from `EditorState::table_map` (so maps already built by `fix_tables` or
@@ -459,8 +512,10 @@ editor.dispatchTransaction = (tr) => editor.applyTransaction(tr);
   bare inline content and Tiptap's string input is HTML. `pasteHTML` / `pasteText` remain the paste algorithms.
 - `RichEditorPlugin` (`#[class]`) is a plugin whose behavior is the app's. Its callbacks live in a thread-local table
   of the engine thread (`HookRef`), since the kernel's plugins and the session are `Send + Sync`. Captured keys are a
-  native keymap consumed while `capturing` is set, reported to JS with `post`; decorations are data a transaction
-  carries under the plugin's key and the plugin maps natively; `filterTransaction` / `appendTransaction` are called
+  native keymap consumed while `capturing` is set, reported to JS with `post`; decorations travel
+  under the plugin's key in a transaction, as Rust values (`set_meta_any`: a component is no JSON, and
+  `dispatchTransaction` may commit the transaction later) beside the JSON the hooks see, and the plugin maps them
+  natively; `filterTransaction` / `appendTransaction` are called
   with `Callback::call` only inside the app's own synchronous calls (`CallGuard`), so the platform's input never
   waits for JS. `dispatchTransaction` is called in the app's calls and posted for input; the Rust transaction waits
   under its `id` until `applyTransaction` takes it, keeping its Rust metadata (history).
@@ -500,7 +555,7 @@ JS describes.
 - **The built-in extensions** (`extensions/kit.rs`): `document` (`doc`), `paragraph`, `text`, `heading` (`levels`),
   `blockquote`, `bullet_list`, `ordered_list`, `list_item`, `task_list`, `task_item` (`nested`), `code_block`
   (Tiptap's code block options), `code_block_highlight` (`defaultLanguage`; `code_block_highlight_with` adds the
-  Rust-only `detect_language` guess for blocks naming no language, the view's only), `hard_break` (`keepMarks`), `horizontal_rule`, `image`, the marks `bold`, `italic`,
+  Rust-only `detect_language` guess for blocks naming no language, the view's only), `hard_break` (`keepMarks`), `horizontal_rule`, `image` (a block; `inline`, false, puts it in the text. Documents saved with images in a paragraph are split at them as they are read: `formats/block_image.rs` for JSON and Markdown, `trim_textblock` for HTML), the marks `bold`, `italic`,
   `strike`, `code`, `underline`, `link`, `highlight`, `subscript`, `superscript`, `text_style`, and `text_align`
   (`types`, `alignments`, `defaultAlignment`: a global attribute), `history` (`depth`, `newGroupDelay`),
   `trailing_node` (`node`, `notAfter`), `typography` (each replacement `false` or a string), `list_keymap`; each with
@@ -588,7 +643,8 @@ commands of the built-in registry (`register_commands` of each module): `setLink
 - **CharacterCount** (`character_count(options) -> Plugin`, key `characterCount`): its state holds the current
   limit (the `characterCount` meta of `setCharacterLimit` changes it) and the options, which `characters(state,
   mode)` / `words(state)` / `character_limit(state)` read. `filter_transaction` refuses a change that grows the
-  count past the limit (a document over it already may shrink). The kernel's filters see a transaction and do not
+  count past the limit (a document over it already may shrink), and `EditorSession::run` then answers that the
+  command did not apply. The kernel's filters see a transaction and do not
   change it, so the paste trimming Tiptap does in its filter happens in `transform_pasted`: the longest start of
   the pasted slice whose result fits (a binary search over the slice's positions, each candidate applied with
   `Node::replace` and counted). The first transaction trims a first document over the limit (`auto_trim`).
