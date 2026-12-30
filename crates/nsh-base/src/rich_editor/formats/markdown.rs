@@ -5254,6 +5254,7 @@ mod part_tests {
             details: details_node_types(schema),
             empty_details_content: OnceCell::new(),
             depth: Cell::new(0),
+            footnotes: &FootnoteIndex::collect(std::slice::from_ref(&root)),
         };
         let blocks = reader.blocks(root.children().unwrap()).unwrap();
         schema
