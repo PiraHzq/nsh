@@ -61,7 +61,8 @@ impl Color {
     }
 
     /// Parses a CSS color: hex, `rgb()` / `rgba()`, `hsl()` / `hsla()`,
-    /// `oklch()`, `oklab()` or a CSS named color.
+    /// `oklch()`, `oklab()`, a CSS named color or a `color-mix()` of any of
+    /// them (color functions nested at most 64 deep).
     pub fn parse(s: &str) -> Option<Color> {
         crate::css::color(s)
     }
@@ -2617,8 +2618,8 @@ style_keys! {
     AlignContent = "alignContent": Layout "Distribute",
     Width = "width": Layout "DimensionValue | \"min-content\" | \"max-content\" | \"fit-content\"",
     Height = "height": Layout "DimensionValue | \"min-content\" | \"max-content\" | \"fit-content\"",
-    MinWidth = "minWidth": Layout "LengthValue",
-    MinHeight = "minHeight": Layout "LengthValue",
+    MinWidth = "minWidth": Layout "DimensionValue" "Default 0; `\"auto\"` is CSS's automatic minimum, which keeps a flex item from shrinking below its content's smallest size.",
+    MinHeight = "minHeight": Layout "DimensionValue" "Default 0; `\"auto\"` is CSS's automatic minimum, which keeps a flex item from shrinking below its content's smallest size.",
     MaxWidth = "maxWidth": Layout "LengthValue",
     MaxHeight = "maxHeight": Layout "LengthValue",
     AspectRatio = "aspectRatio": Layout "number | \"auto\" | `${number}/${number}` | `${number} / ${number}`" "Width over height: a number (`1.5`) or CSS's ratio (`\"16 / 9\"`); `\"auto\"` is none.",
@@ -2652,7 +2653,7 @@ style_keys! {
     BoxShadow = "boxShadow": View "string | BoxShadowLayer[]" "CSS `box-shadow`: offsets, blur, spread and color, several separated by commas, `inset` for inner shadows; or its layers (`[{ x: 0, y: 6, blur: 18, color: \"#0000004d\" }]`), which take numbers, not strings. A layer without a color is the text color (CSS's `currentColor`).",
     BackgroundImage = "backgroundImage": View "string" "CSS gradients drawn over the background color: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`, several separated by commas.",
     BackgroundClip = "backgroundClip": View "\"border-box\" | \"text\"" "Where `backgroundImage` and `backgroundColor` are drawn: `\"border-box\"` (the default) fills the view, `\"text\"` fills only the glyphs of its text, so with `color: \"transparent\"` a gradient becomes the text's color.",
-    Filter = "filter": View "string" "CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: \"filter\"` (or `all`), the native transition engine animates a lone `blur()` radius, including to or from `none`, and applies other filter lists at once; Web forwards CSS `transition-property: filter` to the browser.",
+    Filter = "filter": View "string" "CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: \"filter\"` (or `all`), Windows and Linux animate lists with the same functions in the same order, and changes to or from `none`. Other lists change at once. The web uses CSS transitions.",
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
     MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
     ClipPath = "clipPath": View "string" "CSS's `clip-path`: everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four values, as `margin`) and rounds the corners (`round`, one to four radii in points). `\"polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%)\"` joins points, each a horizontal and a vertical value, after an optional `nonzero,` or `evenodd,` fill rule. A value is a length, a percentage of the width or height, or a `calc()` of the two. `\"none\"` clips nothing. It transitions (`transitionProperty: \"clip-path\"`, or `all`) between two `inset()`s, or between two polygons with the same fill rule and number of points; any other change applies at once, as in CSS.",
@@ -2991,6 +2992,18 @@ impl std::hash::Hash for PropertyValue {
         fn raw(length: taffy::CompactLength) -> (usize, u32) {
             (length.tag(), length.value().to_bits())
         }
+        /// A grid line or span: its kind, number and name.
+        fn placement<H: std::hash::Hasher>(p: &taffy::GridPlacement<String>, state: &mut H) {
+            use taffy::GridPlacement as P;
+            discriminant(p).hash(state);
+            match p {
+                P::Auto => {}
+                P::Line(line) => line.as_i16().hash(state),
+                P::Span(tracks) => tracks.hash(state),
+                P::NamedLine(name, n) => (name, n).hash(state),
+                P::NamedSpan(name, n) => (name, n).hash(state),
+            }
+        }
         discriminant(self).hash(state);
         match self {
             V::Default | V::CurrentColor => {}
@@ -3081,8 +3094,11 @@ impl std::hash::Hash for PropertyValue {
             V::GridTemplate(t) => t.0.0.len().hash(state),
             V::GridTracks(l) => l.len().hash(state),
             V::GridAutoFlow(f) => discriminant(f).hash(state),
-            V::GridLine(l) => (discriminant(&l.start), discriminant(&l.end)).hash(state),
-            V::GridPlacement(p) => discriminant(p).hash(state),
+            V::GridLine(l) => {
+                placement(&l.start, state);
+                placement(&l.end, state);
+            }
+            V::GridPlacement(p) => placement(p, state),
         }
     }
 }
@@ -6013,6 +6029,29 @@ mod tests {
         );
         assert_eq!(a, b);
         assert_eq!(hash(&a), hash(&b));
+        // The lines and spans of a grid item differ in their number or name.
+        let lines = [
+            "auto",
+            "2",
+            "3",
+            "-2",
+            "span 2",
+            "span 3",
+            "2 / 4",
+            "2 / 5",
+            "2 / span 2",
+            "a",
+            "b",
+            "a 2",
+            "span a",
+            "span a 2",
+            "span b",
+        ];
+        let hashes = lines
+            .map(|v| hash(&StyleKey::GridRow.parse_value(StyleValue::Str(v)).unwrap()))
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(hashes.len(), lines.len());
     }
 
     #[test]
@@ -6038,6 +6077,24 @@ mod tests {
             StyleKey::Top.parse_value(StyleValue::Str("auto"))
         );
         assert!(StyleKey::Padding.length_value(Length::Auto).is_err());
+    }
+
+    /// A key that takes `"auto"` says so in its TypeScript type.
+    #[test]
+    fn keys_that_take_auto_are_declared_with_it() {
+        let undeclared: Vec<_> = STYLE_TYPES
+            .iter()
+            .filter(|t| {
+                let key = StyleKey::parse(t.name).unwrap();
+                key.parse_value(StyleValue::Str("auto")).is_ok()
+                    && !["\"auto\"", "DimensionValue", "string"]
+                        .iter()
+                        .any(|ty| t.ts.contains(ty))
+            })
+            .map(|t| t.name)
+            .collect();
+        // CSS has no `auto` maximum: it is read as none, but not declared.
+        assert_eq!(undeclared, ["maxWidth", "maxHeight"]);
     }
 
     #[test]
