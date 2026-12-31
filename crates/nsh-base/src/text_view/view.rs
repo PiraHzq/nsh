@@ -389,6 +389,45 @@ impl TextViewApi {
     }
 }
 
+/// A heading of the document a [`TextView`] shows, as an outline lists
+/// it: its block, level and text without markup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextViewHeading {
+    /// The block's place among the document's blocks.
+    pub block: usize,
+    /// 1 (the largest) to 6.
+    pub level: u8,
+    /// Its text without markup.
+    pub text: String,
+}
+
+impl TextViewApi {
+    /// The headings of the document shown, in order.
+    pub fn headings(&self) -> Vec<TextViewHeading> {
+        self.document.with_untracked(|doc| {
+            doc.blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(block, heading)| match &**heading {
+                    Block::Heading { level, .. } => Some(TextViewHeading {
+                        block,
+                        level: *level,
+                        text: heading.plain_text().trim().to_owned(),
+                    }),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    /// The ref of the row root that shows block `index`, when the view
+    /// shows it: what follows where a block sits in the view, or brings
+    /// it into view.
+    pub fn block_element(&self, index: usize) -> Option<ElementRef> {
+        self.blocks.borrow().get(&index).copied()
+    }
+}
+
 /// The texts holding each search match a view draws, by the match's place:
 /// what `revealRange` brings into view.
 type Found = Rc<std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>>;
